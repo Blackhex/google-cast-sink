@@ -1,0 +1,2 @@
+-keepclassmembers class cz.blackhex.castreceiver.** { *; }
+-keep class com.google.android.gms.cast.** { *; }
