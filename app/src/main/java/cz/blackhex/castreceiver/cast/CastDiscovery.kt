@@ -19,6 +19,16 @@ class CastDiscovery(private val context: Context) {
 
     private var nsdManager: NsdManager? = null
     private var registered = false
+    private var lastPort: Int = 0
+    private var lastFriendlyName: String = ""
+
+    // NsdManager keeps a map keyed by listener identity and refuses to
+    // accept the same instance twice, so each register() needs a fresh
+    // listener. The old listener stays alive until its unregister
+    // callback fires.
+    private var currentListener: NsdManager.RegistrationListener? = null
+    @Volatile
+    private var rebindPending = false
 
     // Persistent device ID (UUID without dashes)
     private val deviceId: String by lazy {
@@ -32,6 +42,8 @@ class CastDiscovery(private val context: Context) {
 
     fun register(port: Int, friendlyName: String) {
         nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+        lastPort = port
+        lastFriendlyName = friendlyName
 
         val serviceInfo = NsdServiceInfo().apply {
             serviceName = friendlyName
@@ -52,25 +64,50 @@ class CastDiscovery(private val context: Context) {
             setAttribute("rs", "")
         }
 
+        val listener = makeListener()
+        currentListener = listener
         nsdManager?.registerService(
             serviceInfo,
             NsdManager.PROTOCOL_DNS_SD,
-            registrationListener
+            listener
         )
     }
 
     fun unregister() {
-        if (registered) {
-            try {
-                nsdManager?.unregisterService(registrationListener)
-            } catch (e: Exception) {
-                Log.w(TAG, "Error unregistering service", e)
-            }
-            registered = false
+        val listener = currentListener ?: return
+        try {
+            nsdManager?.unregisterService(listener)
+        } catch (e: Exception) {
+            Log.w(TAG, "Error unregistering service", e)
+        }
+        registered = false
+        currentListener = null
+    }
+
+    /**
+     * Re-publishes the mDNS advertisement, typically after a network
+     * change (IP swap, Wi-Fi reconnect). Safe to call even if not
+     * currently registered.
+     */
+    fun rebind() {
+        if (lastPort == 0) {
+            Log.d(TAG, "rebind: no prior register() call, skipping")
+            return
+        }
+        Log.d(TAG, "rebind: re-publishing mDNS as $lastFriendlyName")
+        rebindPending = true
+        if (currentListener != null) {
+            // unregister is async; the new register() will happen in
+            // onServiceUnregistered. Don't call register() here or
+            // NsdManager will reject the in-flight listener.
+            unregister()
+        } else {
+            rebindPending = false
+            register(lastPort, lastFriendlyName)
         }
     }
 
-    private val registrationListener = object : NsdManager.RegistrationListener {
+    private fun makeListener() = object : NsdManager.RegistrationListener {
         override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
             Log.d(TAG, "mDNS service registered: ${serviceInfo.serviceName}")
             Log.d(TAG, "  Device ID: $deviceId")
@@ -84,6 +121,10 @@ class CastDiscovery(private val context: Context) {
         override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
             Log.d(TAG, "mDNS service unregistered")
             registered = false
+            if (rebindPending) {
+                rebindPending = false
+                register(lastPort, lastFriendlyName)
+            }
         }
 
         override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {

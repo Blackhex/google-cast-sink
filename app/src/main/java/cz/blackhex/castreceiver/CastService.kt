@@ -7,12 +7,21 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import cz.blackhex.castreceiver.cast.CastDiscovery
 import cz.blackhex.castreceiver.cast.CastProtocolHandler
 import cz.blackhex.castreceiver.cast.CastV2Server
+import java.net.Inet4Address
+import java.net.InetAddress
 
 class CastService : Service() {
 
@@ -49,6 +58,22 @@ class CastService : Service() {
     var protocolHandler: CastProtocolHandler? = null
         private set
 
+    // Wi-Fi keep-alive: high-power radio so AirPlay/Cast latency doesn't
+    // spike when the screen sleeps, plus multicast lock so mDNS / SSDP
+    // packets keep being delivered (Android drops multicast in power-save
+    // by default). Mirrors AirReceiver's `AirReceiverService.c()`.
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    // Dynamic network-change re-bind (AirReceiver's NetworkStateReceiver
+    // pattern). Tracks the active IP and re-publishes mDNS whenever it
+    // changes, so the receiver survives 2.4 <-> 5 GHz roaming, tethering
+    // switches, etc.
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastIp: String? = null
+
     override fun onCreate() {
         super.onCreate()
 
@@ -56,8 +81,10 @@ class CastService : Service() {
 
         instance = this
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        startInForeground()
+        acquireWifiLocks()
         startCastServer()
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -73,6 +100,8 @@ class CastService : Service() {
 
         Log.d(TAG, "onDestroy")
 
+        unregisterNetworkCallback()
+        releaseWifiLocks()
         castDiscovery?.unregister()
         castV2Server?.stop()
         instance = null
@@ -167,6 +196,111 @@ class CastService : Service() {
         }
 
         startActivity(intent)
+    }
+
+    private fun startInForeground() {
+        // On Android 10+ we must declare the foreground service type at
+        // start time so the OS knows this is a media-playback service
+        // and exempts us from background-execution limits. On 14+ this
+        // is enforced and matches FOREGROUND_SERVICE_MEDIA_PLAYBACK.
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun acquireWifiLocks() {
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE)
+                as? WifiManager ?: return
+        // Multicast lock so mDNS / SSDP keep being delivered with the
+        // screen off (Android drops multicast in power-save by default).
+        multicastLock = wifi.createMulticastLock("CastReceiver").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        // High-perf Wi-Fi lock: keeps the radio out of power-save so
+        // streaming latency stays low. WIFI_MODE_FULL_HIGH_PERF is
+        // deprecated; on API 29+ use WIFI_MODE_FULL_LOW_LATENCY.
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wifi.createWifiLock(mode, "CastReceiver").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        Log.d(TAG, "Acquired multicast + Wi-Fi locks (mode=$mode)")
+    }
+
+    private fun releaseWifiLocks() {
+        try { multicastLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        multicastLock = null
+        wifiLock = null
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as? ConnectivityManager ?: return
+        connectivityManager = cm
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                val ip = pickIPv4(lp) ?: return
+                val prev = lastIp
+                if (prev == null) {
+                    // First fire after registerNetworkCallback() — just
+                    // seed lastIp. mDNS is already published on the
+                    // current interface so no rebind needed.
+                    Log.d(TAG, "Initial network IP: $ip")
+                    lastIp = ip
+                    return
+                }
+                if (ip != prev) {
+                    Log.d(TAG, "Network IP changed: $prev -> $ip; rebinding mDNS")
+                    lastIp = ip
+                    castDiscovery?.rebind()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                Log.d(TAG, "Network lost: $network")
+            }
+        }
+        networkCallback = cb
+        try {
+            cm.registerNetworkCallback(request, cb)
+        } catch (e: Exception) {
+            Log.w(TAG, "registerNetworkCallback failed", e)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        try { connectivityManager?.unregisterNetworkCallback(cb) } catch (_: Exception) {}
+        networkCallback = null
+        connectivityManager = null
+    }
+
+    private fun pickIPv4(lp: LinkProperties): String? {
+        for (la in lp.linkAddresses) {
+            val addr: InetAddress = la.address
+            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                return addr.hostAddress
+            }
+        }
+        return null
     }
 
     private fun createNotificationChannel() {

@@ -14,8 +14,11 @@ class CastBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         Log.d(TAG, "onReceive: action=${intent.action}")
 
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            Log.d(TAG, "onReceive: boot completed \u2014 starting CastService")
+        val action = intent.action
+        if (action == Intent.ACTION_BOOT_COMPLETED
+            || action == Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            Log.d(TAG, "onReceive: $action \u2014 starting CastService")
 
             try {
                 val serviceIntent = Intent(context, CastService::class.java)
