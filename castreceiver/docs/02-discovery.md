@@ -164,3 +164,95 @@ same device*:
 This is also why the castapp had to fall back to 8010/8011 — the two
 other services are already on 8009 (and the sibling AirReceiver's HTTP
 on 8008).
+
+## 7. DNS-SD subtype PTRs are mandatory for sender discovery
+
+Browsing for the bare `_googlecast._tcp.local.` parent service type is
+enough to make a device show up in generic mDNS tools (Service Browser,
+`zeroconf.ServiceBrowser`, `avahi-browse`), but is **not enough** for
+the Google Cast SDK pickers shipped inside sender apps. Those pickers
+issue **subtype-filtered PTR queries** like
+`_233637DE._sub._googlecast._tcp.local.` and only show devices that
+respond to that specific subtype. A device without the matching
+subtype PTR is silently filtered out of every Cast picker — even
+though the parent PTR, SRV, TXT and HTTP/TLS endpoints all look correct.
+
+This was confirmed live against the YouTube Android app: the PoC sink
+with full TXT + eureka_info + working CASTV2 lifecycle was
+**invisible** to YouTube until the four subtype PTRs were added, after
+which it appeared on the first picker open.
+
+### Subtypes published by `castreceiver`'s `n4.m.c0()`
+
+Verbatim from [`n4/m.java`](../src/java/sources/n4/m.java) (`c0()`,
+the Cast registration path):
+
+```java
+ArrayList<String> subtypes = new ArrayList<>();
+subtypes.add("%9E5E7C8F47989526C9BCD95D24084F6F0B27C5ED");  // 40-hex SHA-1 multi-app discovery key
+subtypes.add("0F5096E8");                                    // baseline subtype #1
+subtypes.add("674A0243");                                    // baseline subtype #2
+if (a1.Y()) {
+    subtypes.add("233637DE");                                // YouTube — gated by remote-config flag
+}
+s4.a.b("_googlecast._tcp", "_googlecast._tcp", strL, this.C,
+       subtypes.toArray(new String[0]), txtMap);
+```
+
+### Cast app-ID to subtype mapping
+
+| Subtype     | Cast app                              | Senders that query for it           |
+| ----------- | ------------------------------------- | ----------------------------------- |
+| `CC1AD845`  | Default Media Receiver                | PodcastAddict, Spotify, PyChromecast |
+| `233637DE`  | YouTube                               | YouTube Android/iOS                 |
+| `0F5096E8`  | (baseline; unknown app)               | always-on                           |
+| `674A0243`  | (baseline; unknown app)               | always-on                           |
+| `%9E5E7C8F47989526C9BCD95D24084F6F0B27C5ED` | multi-app discovery digest | Cast SDK service-search broadcasts |
+
+The cast app ID is the 8 hex characters before `._sub.` in the queried
+PTR. To see what your phone is actually asking for, run
+`avahi-browse -r _googlecast._tcp` while opening the picker, or
+capture `udp port 5353` on the LAN and grep for `_sub._googlecast`.
+
+### On-wire shape of a subtype announcement
+
+For each subtype the device emits one extra PTR record alongside the
+parent PTR; SRV and TXT are shared:
+
+```
+PTR  _233637DE._sub._googlecast._tcp.local.
+       → PoC-Cast-v4._googlecast._tcp.local        ttl 4500
+SRV  PoC-Cast-v4._googlecast._tcp.local
+       prio 0 weight 0 port 8009 target be5dc4ec…local
+TXT  PoC-Cast-v4._googlecast._tcp.local
+       … (same TXT as parent) …
+```
+
+### python-zeroconf API note
+
+`python-zeroconf` 0.149.16 cannot register the subtype `ServiceInfo`
+using the parent's instance name — that raises
+`ServiceNameAlreadyRegistered`. Use a **fully-qualified subtype
+instance name** instead, sharing addresses/port/properties/server with
+the parent:
+
+```python
+parent_info = ServiceInfo(
+    "_googlecast._tcp.local.",
+    f"{name}._googlecast._tcp.local.",
+    addresses=addrs, port=8009, properties=txt, server=server,
+)
+await azc.async_register_service(parent_info)
+
+for sub in ("233637DE", "CC1AD845", "0F5096E8", "674A0243"):
+    sub_type = f"_{sub}._sub._googlecast._tcp.local."
+    sub_info = ServiceInfo(
+        sub_type,
+        f"{name}.{sub_type}",                # NOT f"{name}._googlecast._tcp.local."
+        addresses=addrs, port=8009, properties=txt, server=server,
+    )
+    await azc.async_register_service(sub_info)
+```
+
+See [`scripts/poc_cast_sink.py`](../scripts/poc_cast_sink.py)
+`_advertise_mdns()` for the working implementation.

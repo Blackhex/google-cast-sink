@@ -24,17 +24,52 @@ will bite a re-implementer.
 - `id` must be exactly 32 hex characters (no dashes); it derives the
   SSDP UDN by inserting dashes at the standard UUID positions.
 - `cd` may be different from `id` on real Google devices (it is on the
-  Nest Hub) but the SoftMedia receiver sets them equal. Either works
-  with the Cast SDK.
+  Nest Hub) but the SoftMedia receiver and Echo Show set them equal.
+  Either works with the Cast SDK — but setting them equal lowercase
+  matches the largest set of working receivers we tested. Setting `cd`
+  uppercase-and-distinct (which the PoC tried briefly) did **not**
+  cause discovery failure on its own but is also not observed on any
+  device that actually appears in the YouTube picker.
 - `ve` = `05` is what every Cast device on the LAN advertises today
   (verified against Nest Hub, Home Mini, TV Streamer, Cast Group).
-- `bs` = the device MAC address as 12 hex chars (no separators). The
-  Cast SDK uses it for "device-near-me" detection; senders show
-  a flag icon if they recognise the MAC's OUI.
+- `bs` is the OUI-prefixed device identifier. `FA8FCA` (Google) +
+  6 hex chars works; Echo Show truncates to 8 chars
+  (`FA8FCA73`) and still appears in pickers, so the field is not
+  strictly a full 12-char MAC. The OUI prefix on its own is enough.
 - `ca` is a capability bitmap; `4101` covers `VIDEO_OUT | AUDIO_OUT |
   CAN_LAUNCH_FROM_NEARBY`. Real Nest Audio is `199172`.
 - `nf` = `1` on all devices observed; meaning is poorly documented but
   setting it to `0` or omitting it makes some senders skip the device.
+- `rm` should be **present but empty string** (`""`), not absent and
+  not a populated token. The third-party CastReceiver
+  ([`n4.m.c0()`](../src/java/sources/n4/m.java)) emits `rm=""` and
+  Echo Show omits it; both work. A populated `rm` token like
+  `9FEC2874870AEEA7` does **not** cause discovery failure on its own
+  (verified) but no observed working device emits one.
+- `rs` should also be an empty string when no app is running. When
+  active, it carries the running app's friendly name (e.g.
+  `"Youtube"`, `"Bluetooth Audio"`).
+- **Subtype PTRs are mandatory.** This is the single largest gap
+  between "device visible to `zeroconf.ServiceBrowser`" and "device
+  visible to the YouTube/PodcastAddict/Google Home picker". The
+  parent PTR alone is not enough — the Cast SDK issues a
+  subtype-filtered PTR query like
+  `_233637DE._sub._googlecast._tcp.local.` (YouTube) or
+  `_CC1AD845._sub._googlecast._tcp.local.` (Default Media Receiver)
+  and silently filters out devices that don't respond to it. The PoC
+  sink advertises `233637DE`, `CC1AD845`, `0F5096E8`, `674A0243`
+  (matching what
+  [`castreceiver/src/java/sources/n4/m.java`](../src/java/sources/n4/m.java)
+  `c0()` registers). Without `233637DE` specifically, the YouTube app
+  on Android will not display the receiver even though every other
+  TXT field, eureka_info field, and CASTV2 endpoint is correct.
+  See [02-discovery.md §7](02-discovery.md#7-dns-sd-subtype-ptrs-are-mandatory-for-sender-discovery).
+- **python-zeroconf API:** in 0.149.16 you **cannot** reuse the
+  parent's instance name for the subtype `ServiceInfo` registration —
+  it raises `ServiceNameAlreadyRegistered`. Use a fully qualified
+  subtype name `f"{name}._{sub}._sub._googlecast._tcp.local."`
+  sharing addresses/port/properties/server with the parent. See
+  [02-discovery.md §7 — python-zeroconf API note](02-discovery.md#python-zeroconf-api-note).
 
 ## 3. Port-fallback isn't required for a fresh sink
 

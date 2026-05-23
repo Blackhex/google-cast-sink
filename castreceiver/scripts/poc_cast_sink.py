@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import datetime
 import hashlib
 import json
@@ -60,6 +61,11 @@ LOG = logging.getLogger("cast_sink")
 
 CERT_DIR = pathlib.Path(__file__).resolve().parents[1] / "cert"
 POC_KEYS = CERT_DIR / "poc_generated"
+
+# Google's OUI prefix for Cast hardware. Cast SDK appears to validate the `bs`
+# field starts with a recognised vendor OUI; using FA:8F:CA matches all the
+# real Cast devices seen on the LAN (Nest Hub, Home Mini, TV Streamer).
+CAST_OUI_HEX = "FA8FCA"
 
 # Namespaces
 NS_HEARTBEAT  = "urn:x-cast:com.google.cast.tp.heartbeat"
@@ -168,6 +174,50 @@ def build_cast_message(source: str, dest: str, namespace: str,
         fields.append((6, 2, payload_utf8 or "{}"))
     body = _emit(fields)
     return struct.pack(">I", len(body)) + body
+
+
+# ---------- protocol-multiplex helper ----------
+
+class _PrefixedReader:
+    """Wraps an asyncio.StreamReader so the first N bytes (already pulled off
+    the wire by a sniffer) are replayed transparently before delegating to the
+    real reader. Supports the readexactly/readline/read methods we use."""
+
+    def __init__(self, prefix: bytes, base: asyncio.StreamReader):
+        self._prefix = prefix
+        self._base = base
+
+    async def read(self, n: int = -1) -> bytes:
+        if not self._prefix:
+            return await self._base.read(n)
+        if n < 0:
+            out = self._prefix
+            self._prefix = b""
+            return out + await self._base.read(-1)
+        if n <= len(self._prefix):
+            out, self._prefix = self._prefix[:n], self._prefix[n:]
+            return out
+        out = self._prefix
+        self._prefix = b""
+        return out + await self._base.read(n - len(out))
+
+    async def readexactly(self, n: int) -> bytes:
+        out = b""
+        while len(out) < n:
+            chunk = await self.read(n - len(out))
+            if not chunk:
+                raise asyncio.IncompleteReadError(out, n)
+            out += chunk
+        return out
+
+    async def readline(self) -> bytes:
+        if b"\n" in self._prefix:
+            idx = self._prefix.index(b"\n") + 1
+            out, self._prefix = self._prefix[:idx], self._prefix[idx:]
+            return out
+        out = self._prefix
+        self._prefix = b""
+        return out + await self._base.readline()
 
 
 # ---------- cert/key bootstrap ----------
@@ -343,6 +393,12 @@ class CastSession:
         ns = msg.get("namespace", "")
         src = msg.get("source_id", ""); dst = msg.get("destination_id", "")
         ptype = msg.get("payload_type", 0)
+        if ptype == 0:
+            preview = (msg.get("payload_utf8") or "")[:200]
+        else:
+            preview = f"<{len(msg.get('payload_binary') or b'')} bytes>"
+        self.log(logging.INFO, "RX ns=%s %s->%s ptype=%d payload=%s",
+                 ns, src, dst, ptype, preview)
         if ns == NS_HEARTBEAT:
             return await self._on_heartbeat(msg)
         if ns == NS_CONNECTION:
@@ -587,9 +643,17 @@ class CastSink:
         self.tls_port = tls_port
         self.http_port = http_port
         self.keys = keys
-        self.device_id = uuid.uuid4().hex          # 32 hex chars for mDNS `id`
+        self.device_id = uuid.uuid4().hex          # 32 lowercase hex for `id`
+        # `cd` (cloud-device-id) must be distinct from `id` on real Cast devices
+        # (Cast SDK picker rejects entries where cd == id). Derive deterministically
+        # from device_id so it's stable across restarts but visibly different.
+        self.cloud_id = hashlib.sha256(self.device_id.encode()).hexdigest()[:32].upper()
+        # `rm` is a 16 uppercase-hex token on real devices; derive deterministically.
+        self.rm_token = hashlib.sha256((self.device_id + "|rm").encode()).hexdigest()[:16].upper()
         self.ssdp_udn = str(uuid.UUID(self.device_id))
-        self.mac_hex = "".join(f"{b:02X}" for b in uuid.uuid4().bytes[:6])
+        # MAC must start with the Cast OUI for SDK acceptance.
+        nic_suffix = hashlib.sha256(self.device_id.encode()).hexdigest()[:6].upper()
+        self.mac_hex = CAST_OUI_HEX + nic_suffix
         self._tls_server: asyncio.AbstractServer | None = None
         self._http_server: asyncio.AbstractServer | None = None
         self._zeroconf = None
@@ -634,41 +698,113 @@ class CastSink:
 
     async def _handle_tls(self, reader, writer):
         addr = writer.get_extra_info("peername") or ("?", 0)
-        LOG.info("new TLS session from %s:%d", addr[0], addr[1])
-        sess = CastSession(addr, reader, writer, self.keys, self)
+        # Multiplex: CastV2 binary frames start with a 4-byte big-endian length
+        # whose first byte is 0x00 for any reasonable message (< 16 MB). HTTP/1.1
+        # methods (GET/POST/HEAD/PUT/OPTIONS) start with an uppercase ASCII
+        # letter (>= 0x40). Real Chromecasts serve /setup/eureka_info over HTTPS
+        # on the same port that speaks CastV2; the Cast SDK picker probes via
+        # HTTPS so we must answer.
+        try:
+            first = await reader.read(4)
+        except Exception:
+            return
+        if not first:
+            return
+        prefixed = _PrefixedReader(first, reader)
+        if first[0] >= 0x40:
+            LOG.info("new HTTPS session from %s:%d", addr[0], addr[1])
+            await self._handle_http(prefixed, writer)
+            return
+        LOG.info("new TLS CastV2 session from %s:%d", addr[0], addr[1])
+        sess = CastSession(addr, prefixed, writer, self.keys, self)
         await sess.run()
 
     # --- HTTP /setup ---
+
+    def _build_eureka_info(self) -> dict:
+        """Top-level /setup/eureka_info JSON. Mirrors the flat schema real
+        Chromecasts return for ?options=detail probes (setup_state=60 +
+        connected=true + raw RSAPublicKey base64 are the picker's gate).
+        """
+        leaf_pub = self.keys["eureka_leaf_cert"].public_key()
+        pub_der = leaf_pub.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.PKCS1,
+        )
+        mac = ":".join(self.mac_hex[i:i + 2] for i in range(0, 12, 2))
+        return {
+            "bssid": "",
+            "build_version": "1.36.151708",
+            "cast_build_revision": "1.36.151708",
+            "connected": True,
+            "ethernet_connected": True,
+            "has_update": False,
+            "hotspot_bssid": mac,
+            "ip_address": self.iface_ip,
+            "locale": "en-US",
+            "location": {"country_code": "US", "latitude": 255.0, "longitude": 255.0},
+            "mac_address": mac,
+            "name": self.name,
+            "noise_level": -90,
+            "opt_in": {"crash": False, "opencast": False, "stats": False},
+            "public_key": base64.b64encode(pub_der).decode("ascii"),
+            "release_track": "stable-channel",
+            "setup_state": 60,
+            "setup_stats": {
+                "historically_succeeded": True,
+                "num_check_connectivity": 0,
+                "num_connect_wifi": 0,
+                "num_connected_wifi_not_saved": 0,
+                "num_initial_eureka_info": 0,
+                "num_obtain_ip": 0,
+            },
+            "ssdp_udn": self.ssdp_udn,
+            "ssid": "",
+            "timezone": "UTC",
+            "tos_accepted": True,
+            "uptime": time.monotonic(),
+            "version": 8,
+            "wpa_configured": True,
+            "wpa_id": 0,
+            "wpa_state": 10,
+        }
 
     async def _start_http(self):
         self._http_server = await asyncio.start_server(
             self._handle_http, host=self.iface_ip, port=self.http_port)
 
     async def _handle_http(self, reader, writer):
+        addr = writer.get_extra_info("peername") or ("?", 0)
         try:
             req_line = await reader.readline()
-            method, path, *_ = req_line.decode("ascii", "replace").split(" ", 2)
-            # Drain headers
-            while await reader.readline() not in (b"\r\n", b""):
-                pass
+            parts = req_line.decode("ascii", "replace").rstrip("\r\n").split(" ")
+            if len(parts) < 2:
+                # Empty / TCP-probe / non-HTTP connection — silently drop.
+                return
+            method, path = parts[0], parts[1]
+            ua = ""
+            content_length = 0
+            # Drain headers; capture User-Agent + Content-Length
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b""):
+                    break
+                try:
+                    name, value = line.decode("latin1").rstrip("\r\n").split(":", 1)
+                    if name.strip().lower() == "user-agent":
+                        ua = value.strip()
+                    elif name.strip().lower() == "content-length":
+                        content_length = int(value.strip())
+                except ValueError:
+                    pass
+            req_body = b""
+            if content_length > 0:
+                req_body = await reader.readexactly(content_length)
             body_bytes = b""
             status = "404 Not Found"
             headers = {"Content-Type": "text/plain", "Server": "Eureka/1.36.151708"}
             if method == "GET" and path.startswith("/setup/eureka_info"):
-                leaf_pem = self.keys["eureka_leaf_cert"].public_bytes(
-                    serialization.Encoding.PEM).decode()
-                info = {
-                    "name": self.name, "version": 8,
-                    "build_info": {"cast_build_revision": "1.36.151708", "build_type": 1},
-                    "device_info": {
-                        "ssdp_udn": self.ssdp_udn,
-                        "mac_address": ":".join(self.mac_hex[i:i+2] for i in range(0, 12, 2)),
-                        "manufacturer": "Google Inc.",
-                        "model_name": "PoC-CastSink",
-                        "product_name": "PoC Cast Sink",
-                        "public_key": leaf_pem,
-                    },
-                }
+                info = self._build_eureka_info()
                 body_bytes = json.dumps(info).encode()
                 headers["Content-Type"] = "application/json"
                 status = "200 OK"
@@ -686,8 +822,10 @@ class CastSink:
             head += "\r\n"
             writer.write(head.encode() + body_bytes)
             await writer.drain()
+            LOG.info("[http %s:%d] %s %s -> %s (ua=%r, len=%d)",
+                     addr[0], addr[1], method, path, status, ua, len(body_bytes))
         except Exception as e:
-            LOG.warning("http handler: %s", e)
+            LOG.warning("http handler [%s:%d]: %s", addr[0], addr[1], e)
         finally:
             try:
                 writer.close(); await writer.wait_closed()
@@ -700,21 +838,42 @@ class CastSink:
         from zeroconf import IPVersion, ServiceInfo
         from zeroconf.asyncio import AsyncZeroconf
         azc = AsyncZeroconf(interfaces=[self.iface_ip], ip_version=IPVersion.V4Only)
+        # Match real Chromecasts + the third-party CastReceiver (AirReceiver on
+        # Echo Show) TXT shape exactly: cd == id (lowercase), rm empty.
         txt = {
             "id": self.device_id, "cd": self.device_id, "fn": self.name,
-            "md": "PoC-CastSink", "ve": "05", "bs": self.mac_hex,
+            "md": "Chromecast", "ve": "05", "bs": self.mac_hex,
             "nf": "1", "ic": "/setup/icon.png", "ca": "4101", "st": "0",
             "rs": "", "rm": "",
         }
+        server = f"{self.device_id}.local."
+        instance = f"{self.name}._googlecast._tcp.local."
+        addrs = [socket.inet_aton(self.iface_ip)]
+        props = {k.encode(): v.encode() for k, v in txt.items()}
         info = ServiceInfo(
             "_googlecast._tcp.local.",
-            f"{self.name}._googlecast._tcp.local.",
-            addresses=[socket.inet_aton(self.iface_ip)],
-            port=self.tls_port,
-            properties={k.encode(): v.encode() for k, v in txt.items()},
-            server=f"{self.device_id}.local.",
+            instance,
+            addresses=addrs, port=self.tls_port,
+            properties=props, server=server,
         )
         await azc.async_register_service(info)
+        # Subtype PTRs the Cast picker actually queries. Without 233637DE the
+        # YouTube app silently filters us out of its device list.
+        # 233637DE=YouTube, CC1AD845=Default Media Receiver,
+        # 0F5096E8 + 674A0243 are baseline subtypes published by AirReceiver.
+        for sub in ("233637DE", "CC1AD845", "0F5096E8", "674A0243"):
+            sub_type = f"_{sub}._sub._googlecast._tcp.local."
+            sub_info = ServiceInfo(
+                sub_type,
+                f"{self.name}.{sub_type}",
+                addresses=addrs, port=self.tls_port,
+                properties=props, server=server,
+            )
+            try:
+                await azc.async_register_service(sub_info)
+                LOG.info("mDNS subtype registered: %s", sub_type)
+            except Exception as e:
+                LOG.warning("mDNS subtype %s register failed: %r", sub, e)
         self._zeroconf = azc
         LOG.info("mDNS registered: %s on %s:%d", info.name, self.iface_ip, self.tls_port)
 

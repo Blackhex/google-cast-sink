@@ -198,10 +198,12 @@ class Validator:
         r = urllib.request.urlopen(f"http://{self.host}:{self.http_port}/setup/eureka_info", timeout=3)
         data = json.loads(r.read())
         self.check("HTTP eureka_info returns name", "name" in data, data.get("name"))
-        self.check("HTTP eureka_info has device_info.ssdp_udn",
-                   bool(data.get("device_info", {}).get("ssdp_udn")))
-        self.check("HTTP eureka_info has public_key",
-                   data.get("device_info", {}).get("public_key", "").startswith("-----BEGIN CERTIFICATE-----"))
+        self.check("HTTP eureka_info has ssdp_udn (flat)", bool(data.get("ssdp_udn")))
+        self.check("HTTP eureka_info has setup_state=60 (flat)",
+                   data.get("setup_state") == 60, data.get("setup_state"))
+        self.check("HTTP eureka_info has public_key (flat raw RSA b64)",
+                   bool(data.get("public_key"))
+                   and not data["public_key"].startswith("-----BEGIN"))
 
     # ---- TLS + CONNECT ----
     def open_tls(self):
