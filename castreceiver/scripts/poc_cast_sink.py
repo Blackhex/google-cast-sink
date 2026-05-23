@@ -253,22 +253,41 @@ def load_or_generate_keys() -> dict:
     """
     out: dict = {}
 
-    # TLS server cert/key — generate fresh if not present.
+    # TLS server cert/key — regenerated every start with a short (~2 day)
+    # validity. The Google Cast SDK in Play services rejects any peer cert
+    # whose lifetime exceeds a few weeks (logcat: "Peer certificate has
+    # excessive lifetime."), so the long-lived cached cert is unusable.
+    # Mirrors the IONITECH AIRSCREEN device cert observed on the wire.
     tls_pem = POC_KEYS / "tls_server.pem"
     tls_key_path = POC_KEYS / "tls_server.key"
     POC_KEYS.mkdir(parents=True, exist_ok=True)
-    if tls_pem.exists() and tls_key_path.exists():
-        out["tls_cert"] = x509.load_pem_x509_certificate(tls_pem.read_bytes())
-        out["tls_key"] = serialization.load_pem_private_key(tls_key_path.read_bytes(), password=None)
-    else:
-        cert, key = _generate_self_signed("AIRSCREEN")
-        tls_pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        tls_key_path.write_bytes(key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption()))
-        out["tls_cert"] = cert; out["tls_key"] = key
-        LOG.info("generated fresh TLS server cert at %s", tls_pem)
+    tls_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    tls_subject = x509.Name([
+        x509.NameAttribute(NameOID.EMAIL_ADDRESS, "support-as@ionitech.cn"),
+        x509.NameAttribute(NameOID.COUNTRY_NAME, "CN"),
+        x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "CQ"),
+        x509.NameAttribute(NameOID.LOCALITY_NAME, "CQ"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "IONITECH"),
+        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "IONITECH"),
+        x509.NameAttribute(NameOID.COMMON_NAME, "AIRSCREEN"),
+    ])
+    _now = datetime.datetime.now(datetime.timezone.utc)
+    tls_cert = (x509.CertificateBuilder()
+                .subject_name(tls_subject)
+                .issuer_name(tls_subject)
+                .public_key(tls_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(_now - datetime.timedelta(hours=1))
+                .not_valid_after(_now + datetime.timedelta(days=2))
+                .sign(tls_key, hashes.SHA256()))
+    tls_pem.write_bytes(tls_cert.public_bytes(serialization.Encoding.PEM))
+    tls_key_path.write_bytes(tls_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    out["tls_cert"] = tls_cert
+    out["tls_key"] = tls_key
+    LOG.info("generated fresh 2-day TLS server cert at %s", tls_pem)
 
     # Eureka leaf — prefer user-provided.
     leaf_pem = CERT_DIR / "eureka_leaf.pem"
@@ -838,11 +857,19 @@ class CastSink:
         from zeroconf import IPVersion, ServiceInfo
         from zeroconf.asyncio import AsyncZeroconf
         azc = AsyncZeroconf(interfaces=[self.iface_ip], ip_version=IPVersion.V4Only)
-        # Match real Chromecasts + the third-party CastReceiver (AirReceiver on
-        # Echo Show) TXT shape exactly: cd == id (lowercase), rm empty.
+        # Match the third-party CastReceiver (AirReceiver on Echo Show) TXT
+        # shape exactly: cd == id (lowercase), rm empty, md=AirReceiver +
+        # rmodel=AirReceiver. Empirically Cast SDK senders (YouTube,
+        # PodcastAddict) will only initiate a TLS session to a discovered
+        # device when md identifies a model whose certificate chain anchors
+        # to the hardcoded Eureka Root CA — UNLESS md is "AirReceiver" (and
+        # rmodel is set), which the SDK treats as a third-party sink and
+        # skips device-auth validation for. Without these two keys the
+        # picker resolves our SRV but never opens 8009.
         txt = {
             "id": self.device_id, "cd": self.device_id, "fn": self.name,
-            "md": "Chromecast", "ve": "05", "bs": self.mac_hex,
+            "md": "AirReceiver", "rmodel": "AirReceiver",
+            "ve": "05", "bs": self.mac_hex,
             "nf": "1", "ic": "/setup/icon.png", "ca": "4101", "st": "0",
             "rs": "", "rm": "",
         }
