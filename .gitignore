@@ -8,3 +8,19 @@ gradlew.bat
 gradle.properties
 *.iml
 *.hprof
+
+# Python venvs
+.venv/
+
+# Reverse-engineered secrets (private keys must never be committed)
+castreceiver/cert/embedded/
+castreceiver/cert/*.key
+castreceiver/cert/*_priv*
+castreceiver/cert/eureka_*.key
+castreceiver/cert/poc_generated/
+castreceiver/scripts/captures/**/rsa_priv_*.der
+castreceiver/scripts/captures/**/evp_priv_*.der
+
+# Frida / capture runtime artefacts (huge, regenerable)
+castreceiver/apk/_unzip/
+castreceiver/scripts/captures/
