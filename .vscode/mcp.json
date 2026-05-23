@@ -1,0 +1,17 @@
+{
+  "servers": {
+    "jadx-mcp-server": {
+      "args": [
+        "run",
+        "--script",
+        "C:\\Projekty\\_scratch\\jadx-mcp-server\\jadx_mcp_server.py",
+        "--jadx-host",
+        "127.0.0.1",
+        "--jadx-port",
+        "8650"
+      ],
+      "command": "uv",
+      "type": "stdio"
+    }
+  }
+}
