@@ -857,11 +857,22 @@ class CastSink:
             properties=props, server=server,
         )
         await azc.async_register_service(info)
-        # Subtype PTRs the Cast picker actually queries. Without 233637DE the
-        # YouTube app silently filters us out of its device list.
-        # 233637DE=YouTube, CC1AD845=Default Media Receiver,
-        # 0F5096E8 + 674A0243 are baseline subtypes published by AirReceiver.
-        for sub in ("233637DE", "CC1AD845", "0F5096E8", "674A0243"):
+        # Subtype PTRs the Cast picker actually queries. Captured live from a
+        # Pixel-class Android sender via sniff_googlecast_queries.py:
+        #   baseline (always polled): %9E5E... SHA1 digest, 8E6C866D,
+        #     CFE7FEDA, 674A0243
+        #   app-specific (polled when picker open in that app):
+        #     233637DE=YouTube, 7A6D1924=PodcastAddict
+        # Without the right subtype the app silently filters us out of its
+        # picker. CC1AD845 (Default Media Receiver) and 0F5096E8 are kept as
+        # cheap insurance for older / non-Pixel senders even though modern
+        # Android doesn't query them.
+        for sub in (
+            "%9E5E7C8F47989526C9BCD95D24084F6F0B27C5ED",
+            "8E6C866D", "CFE7FEDA", "674A0243",
+            "233637DE", "7A6D1924",
+            "CC1AD845", "0F5096E8",
+        ):
             sub_type = f"_{sub}._sub._googlecast._tcp.local."
             sub_info = ServiceInfo(
                 sub_type,
