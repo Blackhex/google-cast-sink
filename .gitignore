@@ -1,4 +1,5 @@
 build/
+app/bin/
 gradle/
 .gradle/
 .idea/
@@ -11,6 +12,14 @@ gradle.properties
 
 # Python venvs
 .venv/
+__pycache__/
+
+# Local Ghidra project files
+castreceiver/ghidra_proj/
+
+# Generated analysis output
+castreceiver/ghidra_out/
+castreceiver/static_air/
 
 # Reverse-engineered secrets (private keys must never be committed)
 castreceiver/cert/embedded/
