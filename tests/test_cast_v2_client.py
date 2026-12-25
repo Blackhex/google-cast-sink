@@ -74,6 +74,49 @@ class CastFrameTest(unittest.TestCase):
         with self.assertRaisesRegex(CastProtocolError, "truncated"):
             decode_cast_frame(body[:-1])
 
+    def test_decode_requires_protocol_version_zero(self):
+        frame = CastFrame(
+            source_id="sender-e2e",
+            destination_id="receiver-0",
+            namespace="urn:x-cast:com.google.cast.receiver",
+            payload_text="{}",
+        )
+        body = encode_cast_frame(frame)[4:]
+        invalid_versions = {
+            "missing": body[2:],
+            "nonzero": body[:1] + b"\x01" + body[2:],
+        }
+
+        for case, malformed_body in invalid_versions.items():
+            with self.subTest(case=case):
+                with self.assertRaises(CastProtocolError):
+                    decode_cast_frame(malformed_body)
+
+    def test_decode_rejects_field_zero(self):
+        frame = CastFrame(
+            source_id="sender-e2e",
+            destination_id="receiver-0",
+            namespace="urn:x-cast:com.google.cast.receiver",
+            payload_text="{}",
+        )
+        body = encode_cast_frame(frame)[4:]
+
+        with self.assertRaises(CastProtocolError):
+            decode_cast_frame(body + b"\x00\x00")
+
+    def test_decode_rejects_overflowed_varint(self):
+        frame = CastFrame(
+            source_id="sender-e2e",
+            destination_id="receiver-0",
+            namespace="urn:x-cast:com.google.cast.receiver",
+            payload_text="{}",
+        )
+        body = encode_cast_frame(frame)[4:]
+        overflowed_uint64 = b"\x80" * 9 + b"\x02"
+
+        with self.assertRaises(CastProtocolError):
+            decode_cast_frame(body + b"\x40" + overflowed_uint64)
+
     def test_decode_rejects_binary_payload_with_wrong_wire_type(self):
         payload = b"\x12\x03abc"
         frame = CastFrame(

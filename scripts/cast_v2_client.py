@@ -35,6 +35,8 @@ def decode_varint(data: bytes, offset: int) -> tuple[int, int]:
     while offset < len(data):
         byte = data[offset]
         offset += 1
+        if shift == 63 and byte > 1:
+            raise CastProtocolError("varint exceeds uint64")
         value |= (byte & 0x7F) << shift
         if not byte & 0x80:
             return value, offset
@@ -61,6 +63,8 @@ def decode_length_fields(
         tag, offset = decode_varint(data, offset)
         field_number = tag >> 3
         wire_type = tag & 7
+        if field_number == 0:
+            raise CastProtocolError("invalid protobuf field number 0")
         if wire_type == 0:
             value, offset = decode_varint(data, offset)
         elif wire_type == 2:
@@ -116,6 +120,11 @@ def decode_cast_frame(body: bytes) -> CastFrame:
             )
         return value
 
+    protocol_version = required_field(1, 0)
+    if protocol_version != 0:
+        raise CastProtocolError(
+            f"unsupported protocol version {protocol_version}"
+        )
     source_value = required_field(2, 2)
     destination_value = required_field(3, 2)
     namespace_value = required_field(4, 2)
