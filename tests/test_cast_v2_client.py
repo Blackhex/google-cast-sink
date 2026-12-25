@@ -1,12 +1,22 @@
+from datetime import datetime, timedelta, timezone
 import struct
 import unittest
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.x509.oid import NameOID
 
 from scripts.cast_v2_client import (
     CastFrame,
     CastProtocolError,
+    MediaStatus,
     decode_cast_frame,
     encode_cast_frame,
+    encode_length_field,
     encode_varint,
+    verify_device_auth_message,
+    verify_playback_advances,
 )
 
 
@@ -142,6 +152,53 @@ class CastFrameTest(unittest.TestCase):
 
         with self.assertRaisesRegex(CastProtocolError, "wire type"):
             decode_cast_frame(bytes(body))
+
+
+class PlaybackAssertionsTest(unittest.TestCase):
+    def test_device_auth_signature_matches_tls_certificate(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "E2E")])
+            )
+            .issuer_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "E2E")])
+            )
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        cert_der = cert.public_bytes(serialization.Encoding.DER)
+        signature = key.sign(cert_der, padding.PKCS1v15(), hashes.SHA256())
+        auth_body = (
+            encode_length_field(1, signature)
+            + encode_length_field(2, cert_der)
+        )
+        auth_response = encode_length_field(2, auth_body)
+
+        verify_device_auth_message(auth_response, cert_der)
+
+    def test_playback_must_enter_playing_and_advance(self):
+        statuses = [
+            MediaStatus("BUFFERING", 0.0, "stream", 1),
+            MediaStatus("PLAYING", 0.0, "stream", 1),
+            MediaStatus("PLAYING", 1.6, "stream", 1),
+        ]
+
+        verify_playback_advances(statuses, "stream")
+
+    def test_playback_rejects_non_advancing_status(self):
+        statuses = [
+            MediaStatus("PLAYING", 4.0, "stream", 1),
+            MediaStatus("PLAYING", 4.0, "stream", 1),
+        ]
+
+        with self.assertRaises(AssertionError):
+            verify_playback_advances(statuses, "stream")
 
 
 if __name__ == "__main__":
