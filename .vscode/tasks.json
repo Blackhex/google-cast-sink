@@ -1,0 +1,178 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build/Assemble/Debug",
+      "type": "shell",
+      "command": ".\\gradlew.bat",
+      "args": [
+        ":app:assembleDebug",
+        "--console=plain"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Build/Assemble/Release",
+      "type": "shell",
+      "command": ".\\gradlew.bat",
+      "args": [
+        ":app:assembleRelease",
+        "--console=plain"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": {
+        "kind": "build"
+      }
+    },
+    {
+      "label": "Test/Unit/Debug",
+      "type": "shell",
+      "command": ".\\gradlew.bat",
+      "args": [
+        ":app:testDebugUnitTest",
+        "--console=plain"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": {
+        "kind": "test"
+      }
+    },
+    {
+      "label": "Test/Unit/Release",
+      "type": "shell",
+      "command": ".\\gradlew.bat",
+      "args": [
+        ":app:testReleaseUnitTest",
+        "--console=plain"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": {
+        "kind": "test"
+      }
+    },
+    {
+      "label": "Test/Lint/Debug",
+      "type": "shell",
+      "command": ".\\gradlew.bat",
+      "args": [
+        ":app:lintDebug",
+        "--console=plain"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": {
+        "kind": "test"
+      }
+    },
+    {
+      "label": "Test/Lint/Release",
+      "type": "shell",
+      "command": ".\\gradlew.bat",
+      "args": [
+        ":app:lintRelease",
+        "--console=plain"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": {
+        "kind": "test"
+      }
+    },
+    {
+      "label": "Deploy/Install/Debug",
+      "type": "shell",
+      "command": "pwsh",
+      "args": [
+        "-NoLogo",
+        "-NoProfile",
+        "-File",
+        "${workspaceFolder}\\scripts\\run-device-task.ps1",
+        "-Operation",
+        "Install",
+        "-Variant",
+        "Debug"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": "none"
+    },
+    {
+      "label": "Deploy/Install/Release",
+      "type": "shell",
+      "command": "pwsh",
+      "args": [
+        "-NoLogo",
+        "-NoProfile",
+        "-File",
+        "${workspaceFolder}\\scripts\\run-device-task.ps1",
+        "-Operation",
+        "Install",
+        "-Variant",
+        "Release"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$gradle",
+      "group": "none"
+    },
+    {
+      "label": "Run/Launch/Debug",
+      "type": "shell",
+      "command": "pwsh",
+      "args": [
+        "-NoLogo",
+        "-NoProfile",
+        "-File",
+        "${workspaceFolder}\\scripts\\run-device-task.ps1",
+        "-Operation",
+        "Launch",
+        "-Variant",
+        "Debug"
+      ],
+      "dependsOrder": "sequence",
+      "dependsOn": "Deploy/Install/Debug",
+      "problemMatcher": []
+    },
+    {
+      "label": "Run/Launch/Release",
+      "type": "shell",
+      "command": "pwsh",
+      "args": [
+        "-NoLogo",
+        "-NoProfile",
+        "-File",
+        "${workspaceFolder}\\scripts\\run-device-task.ps1",
+        "-Operation",
+        "Launch",
+        "-Variant",
+        "Release"
+      ],
+      "dependsOrder": "sequence",
+      "dependsOn": "Deploy/Install/Release",
+      "problemMatcher": []
+    }
+  ]
+}

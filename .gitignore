@@ -9,6 +9,8 @@ gradlew.bat
 gradle.properties
 *.iml
 *.hprof
+.env
+.vscode/task-history.ndjson
 
 # Python venvs
 .venv/
