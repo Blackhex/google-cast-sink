@@ -1,74 +1,130 @@
-# Cast Receiver Android App
+# Cast Receiver for Android
 
-An Android TV application that acts as a Google Cast receiver with video playback speed control.
+An Android TV-oriented Cast receiver application, with a separate research
+area documenting and prototyping a Cast receiver for Echo Show devices.
 
-## Features
+## Android app
 
-- **Google Cast Receiver** — Receives media from Cast sender apps via Cast Connect
-- **Video Playback** — ExoPlayer (Media3) for HLS, DASH, and progressive media
-- **Playback Speed Control** — Adjustable speed (0.25x – 4.0x) via:
-  - Cast custom namespace messages from sender apps
-  - Android TV remote (Fast Forward / Rewind keys)
-  - `customData` field in media load requests
+The Android app is in `app/` and uses the package name
+`cz.blackhex.castreceiver`. Its Cast receiving path is implemented in the app:
+it advertises itself over mDNS and runs a Cast V2 TLS server. The project also
+contains a Cast TV receiver options provider, but media sessions are handled by
+the app's own Cast V2 server and protocol handler.
 
-## Setup
+### Features
 
-### 1. Register a Cast Application
+- Cast V2 discovery and receiver/media message handling.
+- Media playback through AndroidX Media3 ExoPlayer, including HLS, DASH, and
+  progressive media.
+- Play, pause, seek, stop, and volume handling.
+- Playback-speed control from Cast media playback-rate messages, the custom
+  Cast namespace, and Android remote fast-forward/rewind keys.
+- Preset playback speeds from 0.25x to 4.0x, saved between launches.
 
-1. Go to the [Google Cast Developer Console](https://cast.google.com/publish/)
-2. Register a new application as a **Cast Connect** / **Android TV** receiver
-3. Set your Android TV app's package name: `com.example.castreceiver`
-4. Copy the **Application ID** and replace `CAST_APP_ID` in `CastReceiverOptionsProvider.kt`
+The custom speed namespace is
+`urn:x-cast:cz.blackhex.castreceiver.speed`. It accepts `SET_SPEED` with a
+`speed` value, `SPEED_UP`, and `SPEED_DOWN`.
 
-### 2. Build & Run
+### Requirements
 
-```bash
-./gradlew installDebug
+- JDK 17 or 21 (the current Android Gradle Plugin lint tooling fails on JDK 25)
+- Android SDK (compile SDK 35)
+- A connected Android device for installation; ADB must be configured
+
+### Build, test, and install
+
+Run these commands from the repository root in PowerShell:
+
+```powershell
+.\gradlew.bat :app:assembleDebug
+.\gradlew.bat :app:assembleRelease
+.\gradlew.bat :app:testDebugUnitTest
+.\gradlew.bat :app:testReleaseUnitTest
+.\gradlew.bat :app:lintDebug
+.\gradlew.bat :app:lintRelease
 ```
 
-Deploy to an Android TV device or emulator.
+There are currently no Android unit or instrumentation test source files, so
+the unit-test task has no project tests to run yet.
 
-## Custom Namespace Protocol
+If lint fails with an `IllegalArgumentException` containing the Java version,
+run it with JDK 17 or 21. The current Android Gradle Plugin version does not
+parse the JDK 25 version string.
 
-Sender apps communicate playback speed via the namespace `urn:x-cast:com.example.castreceiver.speed`.
+Release packaging requires an external keystore. Set these environment
+variables before running `assembleRelease`, `installRelease`, or a Release
+launch task; none of the values are stored in the repository:
 
-### Messages (Sender → Receiver)
+| Variable | Value |
+| --- | --- |
+| `RELEASE_STORE_FILE` | Absolute or repository-relative path to the release keystore |
+| `RELEASE_STORE_PASSWORD` | Keystore password |
+| `RELEASE_KEY_ALIAS` | Release key alias |
+| `RELEASE_KEY_PASSWORD` | Release key password |
 
-| Type | Payload | Description |
-|------|---------|-------------|
-| `SET_SPEED` | `{"type":"SET_SPEED","speed":1.5}` | Set exact speed |
-| `GET_SPEED` | `{"type":"GET_SPEED"}` | Request current speed |
-| `SPEED_UP` | `{"type":"SPEED_UP"}` | Step to next preset speed |
-| `SPEED_DOWN` | `{"type":"SPEED_DOWN"}` | Step to previous preset speed |
+VS Code tasks inherit these variables from the process that launched VS Code.
+The Gradle build stops with an explicit error when a required variable or the
+keystore file is missing.
 
-### Messages (Receiver → Sender)
+Copy [.env.example](.env.example) to `.env` and set `ANDROID_SERIAL` to the ADB
+target used for installation and launch tasks:
 
-| Type | Payload | Description |
-|------|---------|-------------|
-| `SPEED_CHANGED` | `{"type":"SPEED_CHANGED","speed":1.5}` | Broadcast after speed change |
-| `SPEED_STATUS` | `{"type":"SPEED_STATUS","speed":1.0,"availableSpeeds":[...]}` | Response to `GET_SPEED` |
-
-### Media Load with Speed
-
-Include speed in the `customData` when loading media:
-
-```json
-{
-  "customData": {
-    "playbackSpeed": 1.5
-  }
-}
+```powershell
+Copy-Item .env.example .env
+# ANDROID_SERIAL=192.168.50.132:5555
 ```
 
-## Project Structure
+The `.env` file is gitignored. To install outside VS Code, use the same wrapper
+as the tasks:
 
+```powershell
+pwsh -NoProfile -File .\scripts\run-device-task.ps1 -Operation Install -Variant Debug
+pwsh -NoProfile -File .\scripts\run-device-task.ps1 -Operation Install -Variant Release
 ```
-app/src/main/java/com/example/castreceiver/
-├── CastReceiverOptionsProvider.kt  — Cast configuration & custom namespace registration
-├── MainActivity.kt                 — Player UI, Cast media handling, speed control
-└── PlaybackSpeedManager.kt         — Speed state management & preset stepping
+
+The same operations are available from the VS Code Command Palette with
+`Group/Task/Variant` task labels:
+
+| Task | Purpose |
+| --- | --- |
+| `Build/Assemble/Debug` | Build the debug APK. |
+| `Build/Assemble/Release` | Build and sign the release APK. |
+| `Test/Unit/Debug` | Run debug local Android unit tests. |
+| `Test/Unit/Release` | Run release local Android unit tests. |
+| `Test/Lint/Debug` | Run Android lint for debug. |
+| `Test/Lint/Release` | Run Android lint for release. |
+| `Deploy/Install/Debug` | Install the debug build on `ANDROID_SERIAL`. |
+| `Deploy/Install/Release` | Install the signed release build on `ANDROID_SERIAL`. |
+| `Run/Launch/Debug` | Install the debug build, then launch it on `ANDROID_SERIAL`. |
+| `Run/Launch/Release` | Install the release build, then launch it on `ANDROID_SERIAL`. |
+
+## Cast receiver research and PoC
+
+`castreceiver/` contains notes and tooling from reverse-engineering the
+SoftMedia/AirScreen Cast receiver on an Echo Show 8, along with a separate
+Python Cast V2 sink proof of concept. This is research/prototype material; it
+is not the Android app implementation. Start with
+[`castreceiver/docs/00-summary.md`](castreceiver/docs/00-summary.md) for the
+investigation summary and
+[`castreceiver/scripts/poc_cast_sink.py`](castreceiver/scripts/poc_cast_sink.py)
+for the Python PoC.
+
+The research tools and PoC have their own device, network, and local
+credential requirements. They are intentionally not included in the Android
+VS Code tasks.
+
+## Project layout
+
+```text
+app/
+  src/main/                 Android receiver app
+    java/cz/blackhex/castreceiver/
+      CastActivity.kt       Media3 player UI and playback-speed controls
+      CastService.kt        Foreground service and Cast server lifecycle
+      cast/                 Discovery, Cast V2 protocol, and device auth
+castreceiver/
+  docs/                     Reverse-engineering notes
+  scripts/                  Research probes and Python receiver PoC
+.vscode/
+  tasks.json                Build, test, deploy, and run tasks
 ```
-
-## Preset Speeds
-
-0.25x, 0.5x, 0.75x, 1.0x, 1.25x, 1.5x, 1.75x, 2.0x, 3.0x, 4.0x
