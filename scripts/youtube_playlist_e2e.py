@@ -45,14 +45,25 @@ class E2EConfigurationError(RuntimeError):
     pass
 
 
+_URL_PATTERN = re.compile(
+    r"\b(?:https?|rtsp)://[^\s<>'\"]+",
+    re.IGNORECASE,
+)
+
+
+def _redact_urls(detail: str) -> str:
+    return _URL_PATTERN.sub("<redacted-url>", detail)
+
+
 class E2EDeviceError(RuntimeError):
-    pass
+    def __init__(self, detail: str):
+        super().__init__(_redact_urls(detail))
 
 
 class E2EPlaybackFailure(RuntimeError):
     def __init__(self, phase: str, detail: str):
         self.phase = phase
-        super().__init__(detail)
+        super().__init__(_redact_urls(detail))
 
 
 class PlaylistResolutionError(RuntimeError):
@@ -60,13 +71,19 @@ class PlaylistResolutionError(RuntimeError):
 
 
 def run_adb(serial: str, *args: str) -> str:
-    completed = subprocess.run(
-        ["adb", "-s", serial, *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        completed = subprocess.run(
+            ["adb", "-s", serial, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise E2EDeviceError(
+            f"adb {' '.join(args)} timed out after "
+            f"{error.timeout} seconds"
+        ) from error
     output = (completed.stdout + completed.stderr).strip()
     if completed.returncode != 0:
         raise E2EDeviceError(
@@ -76,13 +93,19 @@ def run_adb(serial: str, *args: str) -> str:
 
 
 def connect_device(serial: str) -> None:
-    completed = subprocess.run(
-        ["adb", "connect", serial],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    try:
+        completed = subprocess.run(
+            ["adb", "connect", serial],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise E2EDeviceError(
+            f"adb connect to {serial} timed out after "
+            f"{error.timeout} seconds"
+        ) from error
     output = (completed.stdout + completed.stderr).strip()
     if completed.returncode != 0:
         raise E2EDeviceError(f"cannot connect to {serial}: {output[:200]}")
@@ -289,15 +312,19 @@ def collect_device_logs(serial: str) -> str:
         "DeviceAuth:D",
         "ExoPlayerImplInternal:E",
         "AndroidRuntime:E",
+        "ActivityManager:I",
         "*:S",
     )
 
 
 FATAL_LOG_PATTERNS = (
-    r"E/CastV2Server.*Server error",
+    r"\bE/CastV2Server(?=[\s(:])",
     r"E/ExoPlayerImplInternal.*Playback error",
     r"FATAL EXCEPTION",
-    r"Process cz\.blackhex\.castreceiver has died",
+    (
+        r"Process cz\.blackhex\.castreceiver"
+        r"(?: \([^)\r\n]+\))? has died"
+    ),
 )
 
 
@@ -339,12 +366,18 @@ def run_e2e(config: E2EConfig) -> None:
             raise E2EPlaybackFailure("protocol", str(error)) from error
         for item in items:
             print(
-                f"[{item.index}/{len(items)}] {item.title}",
+                f"[{item.index}/{len(items)}] {_redact_urls(item.title)}",
                 flush=True,
             )
             try:
                 client.load_and_wait(item.stream_url, item.content_type)
-            except (AssertionError, CastProtocolError, TimeoutError) as error:
+            except (
+                AssertionError,
+                CastProtocolError,
+                OSError,
+                TimeoutError,
+                ssl.SSLError,
+            ) as error:
                 raise E2EPlaybackFailure(
                     f"item-{item.index}",
                     str(error),
@@ -374,7 +407,10 @@ def main() -> int:
         run_e2e(config)
     except (E2EConfigurationError, E2EPlaybackFailure) as error:
         phase = getattr(error, "phase", "configuration")
-        print(f"E2E FAILED: {phase}: {error}", file=sys.stderr)
+        print(
+            f"E2E FAILED: {phase}: {_redact_urls(str(error))}",
+            file=sys.stderr,
+        )
         return 1
     print(
         f"E2E PASSED: {config.item_count} playlist items advanced "

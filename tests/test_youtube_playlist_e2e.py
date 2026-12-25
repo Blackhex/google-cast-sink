@@ -1,23 +1,32 @@
+import io
+import ssl
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from subprocess import CompletedProcess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from scripts.cast_v2_client import CastProtocolError
 from scripts.youtube_playlist_e2e import (
     E2EConfigurationError,
     E2EDeviceError,
     E2EConfig,
+    E2EPlaybackFailure,
     PlaylistResolutionError,
     PlaylistItem,
     assert_no_fatal_logs,
+    collect_device_logs,
     connect_device,
     load_dotenv,
     load_e2e_config,
+    main,
+    prepare_device,
     resolve_playlist,
+    run_adb,
     run_e2e,
 )
 
@@ -155,6 +164,54 @@ class DeviceEvidenceTest(unittest.TestCase):
                 "E/ExoPlayerImplInternal( 8731): Playback error\n"
             )
 
+    def test_log_collection_includes_activity_manager_process_events(self):
+        with patch(
+            "scripts.youtube_playlist_e2e.run_adb",
+            return_value="",
+        ) as adb:
+            collect_device_logs("192.168.50.132:5555")
+
+        adb.assert_called_once_with(
+            "192.168.50.132:5555",
+            "logcat",
+            "-d",
+            "-v",
+            "time",
+            "CastService:D",
+            "CastDiscovery:D",
+            "CastV2Server:D",
+            "CastActivity:D",
+            "CastProtocol:D",
+            "DeviceAuth:D",
+            "ExoPlayerImplInternal:E",
+            "AndroidRuntime:E",
+            "ActivityManager:I",
+            "*:S",
+        )
+
+    def test_logcat_rejects_every_cast_server_error_level_path(self):
+        error_messages = (
+            "Error accepting client",
+            "Server error",
+            "Cannot handle device auth: cert or key is null",
+            "Client handler error",
+        )
+
+        for message in error_messages:
+            with self.subTest(message=message), self.assertRaises(AssertionError):
+                assert_no_fatal_logs(
+                    "12-25 15:00:00.000 "
+                    f"E/CastV2Server( 8731): {message}\n"
+                )
+
+    def test_logcat_rejects_realistic_receiver_process_death(self):
+        with self.assertRaises(AssertionError):
+            assert_no_fatal_logs(
+                "12-25 15:00:00.000 "
+                "I/ActivityManager( 1024): Process "
+                "cz.blackhex.castreceiver (pid 8731) has died: fg TOP\n"
+            )
+
 
 class DeviceConnectionTest(unittest.TestCase):
     def test_rejects_an_unauthorized_adb_target(self):
@@ -170,8 +227,192 @@ class DeviceConnectionTest(unittest.TestCase):
             with self.assertRaisesRegex(E2EDeviceError, "not authorized"):
                 connect_device("192.168.50.132:5555")
 
+    def test_serial_adb_timeout_becomes_a_device_error(self):
+        with patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(
+                ["adb", "-s", "192.168.50.132:5555", "logcat", "-c"],
+                30,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                E2EDeviceError,
+                r"adb logcat -c timed out after 30 seconds",
+            ):
+                run_adb("192.168.50.132:5555", "logcat", "-c")
+
+    def test_adb_connect_timeout_becomes_a_device_error(self):
+        with patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(
+                ["adb", "connect", "192.168.50.132:5555"],
+                15,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                E2EDeviceError,
+                r"adb connect .* timed out after 15 seconds",
+            ):
+                connect_device("192.168.50.132:5555")
+
+    def test_serial_adb_nonzero_exit_becomes_a_device_error(self):
+        with patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            return_value=CompletedProcess(
+                ["adb", "-s", "192.168.50.132:5555", "get-state"],
+                1,
+                "",
+                "error: device offline",
+            ),
+        ):
+            with self.assertRaisesRegex(
+                E2EDeviceError,
+                r"adb get-state failed: error: device offline",
+            ):
+                run_adb("192.168.50.132:5555", "get-state")
+
+    def test_adb_connect_nonzero_exit_becomes_a_device_error(self):
+        with patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            return_value=CompletedProcess(
+                ["adb", "connect", "192.168.50.132:5555"],
+                1,
+                "",
+                "cannot connect",
+            ),
+        ):
+            with self.assertRaisesRegex(
+                E2EDeviceError,
+                r"cannot connect to .*: cannot connect",
+            ):
+                connect_device("192.168.50.132:5555")
+
+    def test_failed_log_collection_redacts_url_from_partial_output(self):
+        stream_url = (
+            "https://media.invalid/video.mp4?"
+            "expire=9999999999&signature=secret-value"
+        )
+        with patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            return_value=CompletedProcess(
+                ["adb", "-s", "192.168.50.132:5555", "logcat", "-d"],
+                1,
+                f"E/CastProtocol: LOAD failed for {stream_url}\n",
+                "logcat read failed",
+            ),
+        ):
+            with self.assertRaises(E2EDeviceError) as raised:
+                run_adb("192.168.50.132:5555", "logcat", "-d")
+
+        detail = str(raised.exception)
+        self.assertNotIn(stream_url, detail)
+        self.assertNotIn("secret-value", detail)
+        self.assertIn("<redacted-url>", detail)
+
+    def test_adb_timeout_is_wrapped_in_the_device_phase(self):
+        config = E2EConfig(
+            serial="192.168.50.132:5555",
+            host="192.168.50.132",
+            playlist_url="https://youtube.invalid/playlist",
+            item_count=1,
+            repo_root=Path("."),
+        )
+        item = PlaylistItem(
+            1,
+            "First",
+            "https://media.invalid/1.mp4",
+            "video/mp4",
+        )
+
+        with patch(
+            "scripts.youtube_playlist_e2e.resolve_playlist",
+            return_value=[item],
+        ), patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(
+                ["adb", "connect", config.serial],
+                15,
+            ),
+        ):
+            with self.assertRaises(E2EPlaybackFailure) as raised:
+                run_e2e(config)
+
+        self.assertEqual(raised.exception.phase, "device")
+
+
+class DevicePreparationTest(unittest.TestCase):
+    def test_connects_clears_logs_stops_and_starts_in_order(self):
+        config = E2EConfig(
+            serial="192.168.50.132:5555",
+            host="192.168.50.132",
+            playlist_url="https://youtube.invalid/playlist",
+            item_count=1,
+            repo_root=Path("."),
+        )
+        calls = Mock()
+
+        with patch(
+            "scripts.youtube_playlist_e2e.connect_device",
+        ) as connect, patch(
+            "scripts.youtube_playlist_e2e.run_adb",
+        ) as adb:
+            calls.attach_mock(connect, "connect")
+            calls.attach_mock(adb, "adb")
+            prepare_device(config)
+
+        self.assertEqual(
+            calls.mock_calls,
+            [
+                call.connect(config.serial),
+                call.adb(config.serial, "logcat", "-c"),
+                call.adb(
+                    config.serial,
+                    "shell",
+                    "am",
+                    "force-stop",
+                    "cz.blackhex.castreceiver",
+                ),
+                call.adb(
+                    config.serial,
+                    "shell",
+                    "am",
+                    "start",
+                    "-n",
+                    "cz.blackhex.castreceiver/.CastActivity",
+                ),
+            ],
+        )
+
 
 class E2ERunTest(unittest.TestCase):
+    def run_with_client(self, client):
+        config = E2EConfig(
+            serial="192.168.50.132:5555",
+            host="192.168.50.132",
+            playlist_url="https://youtube.invalid/playlist",
+            item_count=1,
+            repo_root=Path("."),
+        )
+        item = PlaylistItem(
+            1,
+            "First",
+            "https://media.invalid/1.mp4?sig=secret",
+            "video/mp4",
+        )
+        with patch(
+            "scripts.youtube_playlist_e2e.resolve_playlist",
+            return_value=[item],
+        ), patch(
+            "scripts.youtube_playlist_e2e.prepare_device",
+        ), patch(
+            "scripts.youtube_playlist_e2e.connect_cast_client",
+            return_value=client,
+        ), patch(
+            "scripts.youtube_playlist_e2e.collect_device_logs",
+            return_value="D/CastProtocol: Media: LOAD\n",
+        ):
+            run_e2e(config)
+
     def test_builds_cast_sequence_for_each_playlist_item(self):
         config = E2EConfig(
             serial="192.168.50.132:5555",
@@ -213,6 +454,22 @@ class E2ERunTest(unittest.TestCase):
         connect_device.assert_called_once_with(config.serial)
         client.verify_device_auth.assert_called_once_with()
         client.launch.assert_called_once_with("94D6EAF4")
+        self.assertEqual(
+            client.method_calls,
+            [
+                call.verify_device_auth(),
+                call.launch("94D6EAF4"),
+                call.load_and_wait(
+                    "https://media.invalid/1.mp4",
+                    "video/mp4",
+                ),
+                call.load_and_wait(
+                    "https://media.invalid/2.mp4",
+                    "video/mp4",
+                ),
+                call.close(),
+            ],
+        )
         self.assertIn(
             call(
                 "192.168.50.132:5555",
@@ -223,6 +480,86 @@ class E2ERunTest(unittest.TestCase):
             ),
             adb.mock_calls,
         )
+
+    def test_auth_protocol_failure_uses_protocol_phase(self):
+        client = Mock()
+        client.verify_device_auth.side_effect = CastProtocolError(
+            "malformed device-auth response"
+        )
+
+        with self.assertRaises(E2EPlaybackFailure) as raised:
+            self.run_with_client(client)
+
+        self.assertEqual(raised.exception.phase, "protocol")
+        client.launch.assert_not_called()
+        client.close.assert_called_once_with()
+
+    def test_launch_protocol_failure_uses_protocol_phase(self):
+        client = Mock()
+        client.launch.side_effect = CastProtocolError(
+            "malformed receiver status"
+        )
+
+        with self.assertRaises(E2EPlaybackFailure) as raised:
+            self.run_with_client(client)
+
+        self.assertEqual(raised.exception.phase, "protocol")
+        client.load_and_wait.assert_not_called()
+        client.close.assert_called_once_with()
+
+    def test_load_protocol_failure_uses_item_phase(self):
+        client = Mock()
+        client.load_and_wait.side_effect = CastProtocolError(
+            "malformed media status"
+        )
+
+        with self.assertRaises(E2EPlaybackFailure) as raised:
+            self.run_with_client(client)
+
+        self.assertEqual(raised.exception.phase, "item-1")
+        client.close.assert_called_once_with()
+
+    def test_load_os_error_uses_item_phase(self):
+        client = Mock()
+        client.load_and_wait.side_effect = ConnectionResetError(
+            "Cast socket reset"
+        )
+
+        with self.assertRaises(E2EPlaybackFailure) as raised:
+            self.run_with_client(client)
+
+        self.assertEqual(raised.exception.phase, "item-1")
+        client.close.assert_called_once_with()
+
+    def test_load_ssl_error_uses_item_phase(self):
+        client = Mock()
+        client.load_and_wait.side_effect = ssl.SSLError(
+            "TLS connection closed"
+        )
+
+        with self.assertRaises(E2EPlaybackFailure) as raised:
+            self.run_with_client(client)
+
+        self.assertEqual(raised.exception.phase, "item-1")
+        client.close.assert_called_once_with()
+
+    def test_item_failure_redacts_stream_url_from_detail(self):
+        stream_url = (
+            "https://media.invalid/1.mp4?"
+            "expire=9999999999&signature=secret-value"
+        )
+        client = Mock()
+        client.load_and_wait.side_effect = ConnectionResetError(
+            f"connection reset while loading {stream_url}"
+        )
+
+        with self.assertRaises(E2EPlaybackFailure) as raised:
+            self.run_with_client(client)
+
+        detail = str(raised.exception)
+        self.assertNotIn(stream_url, detail)
+        self.assertNotIn("secret-value", detail)
+        self.assertIn("<redacted-url>", detail)
 
 
 class CliEntryPointTest(unittest.TestCase):
@@ -243,3 +580,39 @@ class CliEntryPointTest(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("--env-file", completed.stdout)
+
+    def test_failure_output_redacts_urls_and_request_signatures(self):
+        config = E2EConfig(
+            serial="192.168.50.132:5555",
+            host="192.168.50.132",
+            playlist_url="https://youtube.invalid/playlist",
+            item_count=1,
+            repo_root=Path("."),
+        )
+        failure = E2EPlaybackFailure(
+            "item-1",
+            "request failed for https://media.invalid/video.mp4?"
+            "expire=9999999999&signature=secret-value",
+        )
+        parser = Mock()
+        parser.parse_args.return_value = SimpleNamespace()
+        stderr = io.StringIO()
+
+        with patch(
+            "scripts.youtube_playlist_e2e.build_parser",
+            return_value=parser,
+        ), patch(
+            "scripts.youtube_playlist_e2e.load_e2e_config",
+            return_value=config,
+        ), patch(
+            "scripts.youtube_playlist_e2e.run_e2e",
+            side_effect=failure,
+        ), redirect_stderr(stderr):
+            result = main()
+
+        output = stderr.getvalue()
+        self.assertEqual(result, 1)
+        self.assertIn("E2E FAILED: item-1:", output)
+        self.assertIn("<redacted-url>", output)
+        self.assertNotIn("media.invalid", output)
+        self.assertNotIn("secret-value", output)
