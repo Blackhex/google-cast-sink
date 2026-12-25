@@ -100,6 +100,30 @@ used to launch VS Code:
 | `Deploy/Install/Release` | Install the signed release build on `ANDROID_SERIAL`. |
 | `Run/Launch/Debug` | Install the debug build, then launch it on `ANDROID_SERIAL`. |
 | `Run/Launch/Release` | Install the release build, then launch it on `ANDROID_SERIAL`. |
+| `Test/E2E YouTube Playlist/Debug` | Install the debug build, then test playlist playback. |
+
+#### YouTube playlist E2E test
+
+Install the host-side test dependencies and create the local configuration:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+Copy-Item .env.example .env
+```
+
+Set these values in `.env`:
+
+| Variable | Purpose |
+| --- | --- |
+| `ANDROID_SERIAL` | ADB target in `host:port` form. |
+| `YOUTUBE_PLAYLIST_URL` | URL of the YouTube playlist to test. |
+| `YOUTUBE_PLAYLIST_ITEMS` | Positive number of playlist items to test. |
+
+Run `Test/E2E YouTube Playlist/Debug` from the VS Code task palette. It runs
+`Deploy/Install/Debug` first, then invokes the playlist runner from the
+repository root. The runner resolves each item to a direct stream URL; it does
+not use the YouTube Cast protocol or drive the YouTube sender app. After
+verifying the requested items, it intentionally leaves the final item playing.
 
 ## Cast receiver research and PoC
 

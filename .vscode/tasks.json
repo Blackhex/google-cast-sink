@@ -197,6 +197,23 @@
       "dependsOrder": "sequence",
       "dependsOn": "Deploy/Install/Release",
       "problemMatcher": []
+    },
+    {
+      "label": "Test/E2E YouTube Playlist/Debug",
+      "type": "shell",
+      "command": "python",
+      "args": [
+        "${workspaceFolder}\\scripts\\youtube_playlist_e2e.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "dependsOrder": "sequence",
+      "dependsOn": "Deploy/Install/Debug",
+      "problemMatcher": [],
+      "group": {
+        "kind": "test"
+      }
     }
   ]
 }
