@@ -3,9 +3,27 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseSigningVariables = listOf(
+    "RELEASE_STORE_FILE",
+    "RELEASE_STORE_PASSWORD",
+    "RELEASE_KEY_ALIAS",
+    "RELEASE_KEY_PASSWORD",
+)
+
 android {
     namespace = "cz.blackhex.castreceiver"
     compileSdk = 35
+
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file(
+                System.getenv("RELEASE_STORE_FILE") ?: "release-signing-not-configured.keystore"
+            )
+            storePassword = System.getenv("RELEASE_STORE_PASSWORD") ?: "not-configured"
+            keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: "not-configured"
+            keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: "not-configured"
+        }
+    }
 
     defaultConfig {
         applicationId = "cz.blackhex.castreceiver"
@@ -18,6 +36,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -54,4 +73,29 @@ dependencies {
 
     // Material Design
     implementation("com.google.android.material:material:1.12.0")
+}
+
+val validateReleaseSigning = tasks.register("validateReleaseSigning") {
+    group = "verification"
+    description = "Validates the environment-based release signing configuration."
+
+    doLast {
+        val missingVariables = releaseSigningVariables.filter {
+            System.getenv(it).isNullOrBlank()
+        }
+        if (missingVariables.isNotEmpty()) {
+            throw GradleException(
+                "Release signing is not configured. Set: ${missingVariables.joinToString(", ")}"
+            )
+        }
+
+        val storeFile = rootProject.file(checkNotNull(System.getenv("RELEASE_STORE_FILE")))
+        if (!storeFile.isFile) {
+            throw GradleException("Release keystore not found: $storeFile")
+        }
+    }
+}
+
+tasks.matching { it.name in setOf("packageRelease", "signReleaseBundle") }.configureEach {
+    dependsOn(validateReleaseSigning)
 }
