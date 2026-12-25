@@ -121,9 +121,16 @@ Set these values in `.env`:
 
 Run `Test/E2E YouTube Playlist/Debug` from the VS Code task palette. It runs
 `Deploy/Install/Debug` first, then invokes the playlist runner from the
-repository root. The runner resolves each item to a direct stream URL; it does
-not use the YouTube Cast protocol or drive the YouTube sender app. After
-verifying the requested items, it intentionally leaves the final item playing.
+repository root. Cast traffic is forwarded through the local ADB server to the
+physical device selected by `ANDROID_SERIAL`; a separate `--host` is not
+supported. The runner gives yt-dlp two minutes to resolve the first requested
+entries and does not display extractor diagnostics or stream URLs. It prefers
+progressive media and falls back to a native HLS manifest. It does not use the
+YouTube Cast protocol or drive the YouTube sender app.
+
+Each item must advance at least one second across separate `PLAYING`
+`GET_STATUS` replies for the same media session after `LOAD` is acknowledged.
+The test also checks for fatal receiver logs and leaves the final item playing.
 
 ## Cast receiver research and PoC
 

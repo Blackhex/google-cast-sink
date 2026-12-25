@@ -77,12 +77,19 @@ class _ScriptedSocket:
         pass
 
 
-def _wire_frame(*, payload_text=None, payload_binary=None):
+def _wire_frame(
+    *,
+    payload_text=None,
+    payload_binary=None,
+    namespace=None,
+    source_id="receiver-0",
+    destination_id="sender-e2e",
+):
     return encode_cast_frame(
         CastFrame(
-            source_id="receiver-0",
-            destination_id="sender-e2e",
-            namespace=(
+            source_id=source_id,
+            destination_id=destination_id,
+            namespace=namespace or (
                 "urn:x-cast:com.google.cast.receiver"
                 if payload_text is not None
                 else "urn:x-cast:com.google.cast.tp.deviceauth"
@@ -90,6 +97,26 @@ def _wire_frame(*, payload_text=None, payload_binary=None):
             payload_text=payload_text,
             payload_binary=payload_binary,
         )
+    )
+
+
+def _playing(position, *, session_id=7, content_id="stream"):
+    return {
+        "playerState": "PLAYING",
+        "mediaSessionId": session_id,
+        "currentTime": position,
+        "media": {"contentId": content_id},
+    }
+
+
+def _media_reply(request_id, *statuses, kind="MEDIA_STATUS", **address):
+    return _wire_frame(
+        source_id=address.pop("source_id", "transport-0"),
+        namespace="urn:x-cast:com.google.cast.media",
+        payload_text=json.dumps({
+            "type": kind, "requestId": request_id, "status": statuses,
+        }),
+        **address,
     )
 
 
@@ -263,6 +290,7 @@ class PlaybackAssertionsTest(unittest.TestCase):
                     with self.assertRaises(TimeoutError):
                         if operation == "json":
                             client._wait_json(
+                                "receiver-0",
                                 "urn:x-cast:com.google.cast.receiver",
                                 1,
                                 timeout,
@@ -358,6 +386,13 @@ class PlaybackAssertionsTest(unittest.TestCase):
 
         verify_device_auth_message(auth_response, cert_der)
 
+        corrupted = bytes([signature[0] ^ 1]) + signature[1:]
+        invalid_response = encode_length_field(
+            2, encode_length_field(1, corrupted) + encode_length_field(2, cert_der)
+        )
+        with self.assertRaises(CastProtocolError):
+            verify_device_auth_message(invalid_response, cert_der)
+
     def test_device_auth_rejects_missing_or_wrong_wire_type_fields(self):
         huge_varint = encode_varint(2**64 - 1)
         signature_as_varint = encode_varint((1 << 3) | 0) + huge_varint
@@ -414,13 +449,14 @@ class PlaybackAssertionsTest(unittest.TestCase):
         verify_playback_advances(statuses, "stream")
 
     def test_playback_rejects_non_advancing_status(self):
-        statuses = [
-            MediaStatus("PLAYING", 4.0, "stream", 1),
-            MediaStatus("PLAYING", 4.0, "stream", 1),
-        ]
-
-        with self.assertRaises(AssertionError):
-            verify_playback_advances(statuses, "stream")
+        for position in (4.0, 1e20):
+            with self.subTest(position=position):
+                statuses = [
+                    MediaStatus("PLAYING", position, "stream", 1),
+                    MediaStatus("PLAYING", position, "stream", 1),
+                ]
+                with self.assertRaises(AssertionError):
+                    verify_playback_advances(statuses, "stream")
 
     def test_playback_rejects_advancement_from_a_different_session(self):
         statuses = [
@@ -430,6 +466,88 @@ class PlaybackAssertionsTest(unittest.TestCase):
 
         with self.assertRaises(AssertionError):
             verify_playback_advances(statuses, "stream")
+
+
+class MediaRequestTest(unittest.TestCase):
+    def load(self, *replies):
+        sock = _ScriptedSocket(b"".join(replies))
+        client = CastV2Client(sock, b"")
+        client._transport_id = "transport-0"
+        clock = _FakeClock()
+        with (
+            patch("scripts.cast_v2_client.time.monotonic", clock.monotonic),
+            patch("scripts.cast_v2_client.time.sleep", clock.advance),
+        ):
+            status = client.load_and_wait("stream", "video/mp4", 0.75, 0)
+        requests = [json.loads(decode_cast_frame(wire[4:]).payload_text) for wire in sock.sent]
+        return status, requests
+
+    def test_rejected_load_cannot_pass_even_if_status_like_data_advances(self):
+        with self.assertRaisesRegex(CastProtocolError, "LOAD.*MEDIA_STATUS"):
+            self.load(
+                _media_reply(1, _playing(0), kind="LOAD_FAILED"),
+                _media_reply(2, _playing(2)),
+                _media_reply(3, _playing(3)),
+            )
+
+    def test_load_reply_does_not_count_as_a_playback_sample(self):
+        status, requests = self.load(
+            _media_reply(1, _playing(0)),
+            _media_reply(2, _playing(2)),
+            _media_reply(3, _playing(3)),
+        )
+        self.assertEqual(status.current_time, 3.0)
+        self.assertEqual([request["type"] for request in requests], [
+            "LOAD", "GET_STATUS", "GET_STATUS",
+        ])
+
+    def test_same_reply_or_mismatched_content_or_session_cannot_prove_advancement(self):
+        for unrelated in (
+            _playing(6, session_id=8),
+            _playing(6, content_id="previous-item"),
+        ):
+            with self.subTest(unrelated=unrelated), self.assertRaisesRegex(
+                AssertionError, "did not advance"
+            ):
+                self.load(
+                    _media_reply(1),
+                    _media_reply(2, _playing(0), _playing(5)),
+                    _media_reply(3, unrelated),
+                )
+
+    def test_ignores_media_replies_not_addressed_to_this_exchange(self):
+        for address in ({"source_id": "receiver-0"}, {"destination_id": "sender-other"}):
+            with self.subTest(address=address):
+                status, _ = self.load(
+                    _media_reply(1, kind="LOAD_FAILED", **address),
+                    _media_reply(1),  # The receiver can acknowledge before its player starts.
+                    _media_reply(2, _playing(0)),
+                    _media_reply(3, _playing(99), **address),
+                    _media_reply(3, _playing(1.5)),
+                )
+                self.assertEqual(status.current_time, 1.5)
+
+    def test_get_status_must_return_media_status(self):
+        with self.assertRaisesRegex(CastProtocolError, "GET_STATUS.*MEDIA_STATUS"):
+            self.load(
+                _media_reply(1),
+                _media_reply(2, _playing(0)),
+                _media_reply(3, _playing(2), kind="INVALID_REQUEST"),
+            )
+
+    def test_rejects_invalid_matching_media_fields(self):
+        for invalid in (
+            {"mediaSessionId": None},
+            {"mediaSessionId": True},
+            {"currentTime": "not-a-position"},
+            {"currentTime": float("inf")},
+        ):
+            with self.subTest(field=list(invalid)), self.assertRaises(CastProtocolError):
+                self.load(
+                    _media_reply(1),
+                    _media_reply(2, {**_playing(0), **invalid}),
+                    _media_reply(3, _playing(2)),
+                )
 
 
 if __name__ == "__main__":

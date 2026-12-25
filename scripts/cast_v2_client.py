@@ -1,12 +1,14 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+import math
 import socket
 import ssl
 import struct
 import time
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
@@ -236,16 +238,22 @@ def verify_device_auth_message(payload: bytes, peer_cert_der: bytes) -> None:
     )
     if response_cert_der != peer_cert_der:
         raise CastProtocolError("device-auth certificate differs from TLS cert")
-    certificate = x509.load_der_x509_certificate(response_cert_der)
-    public_key = certificate.public_key()
+    try:
+        certificate = x509.load_der_x509_certificate(response_cert_der)
+        public_key = certificate.public_key()
+    except (ValueError, UnsupportedAlgorithm) as error:
+        raise CastProtocolError("invalid device-auth certificate") from error
     if not isinstance(public_key, rsa.RSAPublicKey):
         raise CastProtocolError("device-auth certificate is not RSA")
-    public_key.verify(
-        signature,
-        peer_cert_der,
-        padding.PKCS1v15(),
-        hashes.SHA256(),
-    )
+    try:
+        public_key.verify(
+            signature,
+            peer_cert_der,
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+    except InvalidSignature as error:
+        raise CastProtocolError("invalid device-auth signature") from error
 
 
 def verify_playback_advances(
@@ -262,7 +270,7 @@ def verify_playback_advances(
     if not any(
         status.player_state == "PLAYING"
         and status.media_session_id == playing.media_session_id
-        and status.current_time >= playing.current_time + 1.0
+        and status.current_time - playing.current_time >= 1.0
         for status in matching
         if status is not playing
     ):
@@ -309,6 +317,7 @@ class CastV2Client:
 
     def _wait_json(
         self,
+        source_id: str,
         namespace: str,
         request_id: int,
         timeout: float,
@@ -319,10 +328,22 @@ class CastV2Client:
                 frame = self._receive_frame(deadline)
             except socket.timeout:
                 continue
-            if frame.namespace != namespace or frame.payload_text is None:
+            if (
+                frame.namespace != namespace
+                or frame.source_id != source_id
+                or frame.destination_id != self._sender_id
+            ):
                 continue
-            payload = json.loads(frame.payload_text)
-            if payload.get("requestId") == request_id:
+            if frame.payload_text is None:
+                raise CastProtocolError("expected a text Cast response")
+            try:
+                payload = json.loads(frame.payload_text)
+            except (ValueError, RecursionError) as error:
+                raise CastProtocolError("invalid Cast JSON response") from error
+            if not isinstance(payload, dict):
+                raise CastProtocolError("Cast JSON response is not an object")
+            reply_id = payload.get("requestId")
+            if type(reply_id) is int and reply_id == request_id:
                 return payload
         raise TimeoutError(
             f"timed out waiting for requestId={request_id} on {namespace}"
@@ -369,8 +390,11 @@ class CastV2Client:
             if (
                 frame.namespace
                 == "urn:x-cast:com.google.cast.tp.deviceauth"
-                and frame.payload_binary is not None
+                and frame.source_id == self._receiver_id
+                and frame.destination_id == self._sender_id
             ):
+                if frame.payload_binary is None:
+                    raise CastProtocolError("expected a binary device-auth response")
                 verify_device_auth_message(
                     frame.payload_binary,
                     self._peer_cert_der,
@@ -391,14 +415,12 @@ class CastV2Client:
             {"type": "GET_STATUS", "requestId": status_request_id},
         )
         status = self._wait_json(
+            self._receiver_id,
             "urn:x-cast:com.google.cast.receiver",
             status_request_id,
             5.0,
         )
-        if status.get("type") != "RECEIVER_STATUS":
-            raise CastProtocolError(
-                "GET_STATUS did not return RECEIVER_STATUS"
-            )
+        self._receiver_status(status, "GET_STATUS")
 
         launch_request_id = self._next_request_id()
         self._send_json(
@@ -411,15 +433,16 @@ class CastV2Client:
             },
         )
         launch = self._wait_json(
+            self._receiver_id,
             "urn:x-cast:com.google.cast.receiver",
             launch_request_id,
             5.0,
         )
-        if launch.get("type") != "RECEIVER_STATUS":
-            raise CastProtocolError(
-                "LAUNCH did not return RECEIVER_STATUS"
-            )
-        applications = launch.get("status", {}).get("applications", [])
+        applications = self._receiver_status(launch, "LAUNCH").get("applications", [])
+        if not isinstance(applications, list) or any(
+            not isinstance(item, dict) for item in applications
+        ):
+            raise CastProtocolError("invalid receiver application list")
         application = next(
             (
                 item
@@ -444,6 +467,15 @@ class CastV2Client:
             {"type": "CONNECT", "origin": {}},
         )
         return self._transport_id
+
+    @staticmethod
+    def _receiver_status(payload: dict, command: str) -> dict:
+        if payload.get("type") != "RECEIVER_STATUS":
+            raise CastProtocolError(f"{command} did not return RECEIVER_STATUS")
+        status = payload.get("status")
+        if not isinstance(status, dict):
+            raise CastProtocolError("invalid receiver status")
+        return status
 
     def load_and_wait(
         self,
@@ -471,11 +503,14 @@ class CastV2Client:
             },
         )
         load_reply = self._wait_json(
+            self._transport_id,
             "urn:x-cast:com.google.cast.media",
             load_request_id,
             start_timeout,
         )
-        statuses = self._parse_statuses(load_reply, stream_url)
+        # LOAD can be acknowledged before playback has started; only polls are evidence.
+        self._parse_statuses(load_reply, stream_url, "LOAD")
+        playing_samples: list[MediaStatus] = []
         deadline = time.monotonic() + start_timeout + advance_timeout
         while time.monotonic() < deadline:
             request_id = self._next_request_id()
@@ -485,34 +520,66 @@ class CastV2Client:
                 {"type": "GET_STATUS", "requestId": request_id},
             )
             reply = self._wait_json(
+                self._transport_id,
                 "urn:x-cast:com.google.cast.media",
                 request_id,
-                min(5.0, max(0.1, deadline - time.monotonic())),
+                min(5.0, deadline - time.monotonic()),
             )
-            statuses.extend(self._parse_statuses(reply, stream_url))
-            try:
-                verify_playback_advances(statuses, stream_url)
-                return statuses[-1]
-            except AssertionError:
-                time.sleep(0.5)
-        verify_playback_advances(statuses, stream_url)
+            samples = self._parse_statuses(reply, stream_url, "GET_STATUS")
+            # Count at most one PLAYING sample per request, from the same session.
+            sample = next((
+                status for status in samples
+                if status.player_state == "PLAYING"
+                and (
+                    not playing_samples
+                    or status.media_session_id == playing_samples[0].media_session_id
+                )
+            ), None)
+            if sample is not None:
+                playing_samples.append(sample)
+                try:
+                    verify_playback_advances(playing_samples, stream_url)
+                except AssertionError:
+                    pass
+                else:
+                    return sample
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        verify_playback_advances(playing_samples, stream_url)
         raise CastProtocolError("unreachable playback assertion")
 
     @staticmethod
-    def _parse_statuses(payload: dict, content_id: str) -> list[MediaStatus]:
+    def _parse_statuses(payload: dict, content_id: str, command: str) -> list[MediaStatus]:
+        if payload.get("type") != "MEDIA_STATUS":
+            raise CastProtocolError(f"{command} did not return MEDIA_STATUS")
+        entries = payload.get("status")
+        if not isinstance(entries, list):
+            raise CastProtocolError("invalid media status list")
         statuses = []
-        for status in payload.get("status", []):
+        for status in entries:
+            if not isinstance(status, dict):
+                raise CastProtocolError("invalid media status entry")
             media = status.get("media", {})
+            if not isinstance(media, dict):
+                raise CastProtocolError("invalid media status metadata")
             if media.get("contentId") != content_id:
                 continue
-            statuses.append(
-                MediaStatus(
-                    str(status.get("playerState", "")),
-                    float(status.get("currentTime", 0.0)),
-                    str(media["contentId"]),
-                    int(status.get("mediaSessionId", 0)),
-                )
-            )
+            state = status.get("playerState")
+            position = status.get("currentTime")
+            session_id = status.get("mediaSessionId")
+            if (
+                not isinstance(state, str)
+                or type(position) not in (int, float)
+                or type(session_id) is not int
+                or session_id <= 0
+            ):
+                raise CastProtocolError("invalid media status fields")
+            try:
+                current_time = float(position)
+            except OverflowError as error:
+                raise CastProtocolError("invalid media status currentTime") from error
+            if not math.isfinite(current_time) or current_time < 0:
+                raise CastProtocolError("invalid media status currentTime")
+            statuses.append(MediaStatus(state, current_time, content_id, session_id))
         return statuses
 
     def close(self) -> None:
