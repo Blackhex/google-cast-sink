@@ -12,10 +12,16 @@ try:
 except ModuleNotFoundError:
     YoutubeDL = None
 
-from scripts.cast_v2_client import (
-    CastProtocolError,
-    CastV2Client,
-)
+if __package__:
+    from scripts.cast_v2_client import (
+        CastProtocolError,
+        CastV2Client,
+    )
+else:
+    from cast_v2_client import (
+        CastProtocolError,
+        CastV2Client,
+    )
 
 
 @dataclass(frozen=True)
@@ -39,8 +45,86 @@ class E2EConfigurationError(RuntimeError):
     pass
 
 
+class E2EDeviceError(RuntimeError):
+    pass
+
+
+class E2EPlaybackFailure(RuntimeError):
+    def __init__(self, phase: str, detail: str):
+        self.phase = phase
+        super().__init__(detail)
+
+
 class PlaylistResolutionError(RuntimeError):
     pass
+
+
+def run_adb(serial: str, *args: str) -> str:
+    completed = subprocess.run(
+        ["adb", "-s", serial, *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    output = (completed.stdout + completed.stderr).strip()
+    if completed.returncode != 0:
+        raise E2EDeviceError(
+            f"adb {' '.join(args)} failed: {output[:300]}"
+        )
+    return completed.stdout.strip()
+
+
+def connect_device(serial: str) -> None:
+    completed = subprocess.run(
+        ["adb", "connect", serial],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    output = (completed.stdout + completed.stderr).strip()
+    if completed.returncode != 0:
+        raise E2EDeviceError(f"cannot connect to {serial}: {output[:200]}")
+    state = run_adb(serial, "get-state")
+    if state != "device":
+        raise E2EDeviceError(
+            f"{serial} is not authorized and ready; state={state!r}"
+        )
+
+
+def prepare_device(config: E2EConfig) -> None:
+    connect_device(config.serial)
+    run_adb(config.serial, "logcat", "-c")
+    run_adb(
+        config.serial,
+        "shell",
+        "am",
+        "force-stop",
+        "cz.blackhex.castreceiver",
+    )
+    run_adb(
+        config.serial,
+        "shell",
+        "am",
+        "start",
+        "-n",
+        "cz.blackhex.castreceiver/.CastActivity",
+    )
+
+
+def connect_cast_client(config: E2EConfig) -> CastV2Client:
+    deadline = time.monotonic() + 30.0
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            return CastV2Client.connect(config.host, 8009, timeout=3.0)
+        except (OSError, TimeoutError, ssl.SSLError) as error:
+            last_error = error
+            time.sleep(0.5)
+    raise E2EDeviceError(
+        f"Cast port 8009 did not become ready: {last_error}"
+    )
 
 
 def load_dotenv(path: Path) -> dict[str, str]:
@@ -188,3 +272,116 @@ def resolve_playlist(url: str, item_count: int) -> list[PlaylistItem]:
             f"expected {item_count}"
         )
     return items
+
+
+def collect_device_logs(serial: str) -> str:
+    return run_adb(
+        serial,
+        "logcat",
+        "-d",
+        "-v",
+        "time",
+        "CastService:D",
+        "CastDiscovery:D",
+        "CastV2Server:D",
+        "CastActivity:D",
+        "CastProtocol:D",
+        "DeviceAuth:D",
+        "ExoPlayerImplInternal:E",
+        "AndroidRuntime:E",
+        "*:S",
+    )
+
+
+FATAL_LOG_PATTERNS = (
+    r"E/CastV2Server.*Server error",
+    r"E/ExoPlayerImplInternal.*Playback error",
+    r"FATAL EXCEPTION",
+    r"Process cz\.blackhex\.castreceiver has died",
+)
+
+
+def assert_no_fatal_logs(logs: str) -> None:
+    matches = [
+        pattern
+        for pattern in FATAL_LOG_PATTERNS
+        if re.search(pattern, logs)
+    ]
+    if matches:
+        raise AssertionError(
+            "fatal device log detected: " + ", ".join(matches)
+        )
+
+
+def run_e2e(config: E2EConfig) -> None:
+    try:
+        items = resolve_playlist(config.playlist_url, config.item_count)
+    except PlaylistResolutionError as error:
+        raise E2EPlaybackFailure("playlist", str(error)) from error
+
+    try:
+        prepare_device(config)
+        client = connect_cast_client(config)
+    except (E2EDeviceError, OSError, TimeoutError, ssl.SSLError) as error:
+        raise E2EPlaybackFailure("device", str(error)) from error
+
+    try:
+        try:
+            client.verify_device_auth()
+            client.launch("94D6EAF4")
+        except (
+            AssertionError,
+            CastProtocolError,
+            OSError,
+            TimeoutError,
+            ssl.SSLError,
+        ) as error:
+            raise E2EPlaybackFailure("protocol", str(error)) from error
+        for item in items:
+            print(
+                f"[{item.index}/{len(items)}] {item.title}",
+                flush=True,
+            )
+            try:
+                client.load_and_wait(item.stream_url, item.content_type)
+            except (AssertionError, CastProtocolError, TimeoutError) as error:
+                raise E2EPlaybackFailure(
+                    f"item-{item.index}",
+                    str(error),
+                ) from error
+        try:
+            assert_no_fatal_logs(collect_device_logs(config.serial))
+        except (AssertionError, E2EDeviceError) as error:
+            raise E2EPlaybackFailure("device-logs", str(error)) from error
+    finally:
+        client.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--env-file", default=".env")
+    parser.add_argument("--serial")
+    parser.add_argument("--host")
+    parser.add_argument("--playlist")
+    parser.add_argument("--items", type=int)
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    try:
+        config = load_e2e_config(parser.parse_args())
+        run_e2e(config)
+    except (E2EConfigurationError, E2EPlaybackFailure) as error:
+        phase = getattr(error, "phase", "configuration")
+        print(f"E2E FAILED: {phase}: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"E2E PASSED: {config.item_count} playlist items advanced "
+        f"on {config.serial}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

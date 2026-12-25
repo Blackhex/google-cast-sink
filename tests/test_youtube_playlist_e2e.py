@@ -1,16 +1,24 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from subprocess import CompletedProcess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from scripts.youtube_playlist_e2e import (
     E2EConfigurationError,
+    E2EDeviceError,
+    E2EConfig,
     PlaylistResolutionError,
+    PlaylistItem,
+    assert_no_fatal_logs,
+    connect_device,
     load_dotenv,
     load_e2e_config,
     resolve_playlist,
+    run_e2e,
 )
 
 
@@ -131,3 +139,107 @@ class PlaylistResolverTest(unittest.TestCase):
                 "requirements-dev.txt",
             ):
                 resolve_playlist("https://youtube.invalid/playlist", 2)
+
+
+class DeviceEvidenceTest(unittest.TestCase):
+    def test_clean_logcat_has_no_fatal_events(self):
+        assert_no_fatal_logs(
+            "D/CastV2Server: Client connected\n"
+            "D/CastProtocol: Media: LOAD\n"
+        )
+
+    def test_logcat_rejects_exoplayer_failure(self):
+        with self.assertRaises(AssertionError):
+            assert_no_fatal_logs(
+                "12-25 15:00:00.000 "
+                "E/ExoPlayerImplInternal( 8731): Playback error\n"
+            )
+
+
+class DeviceConnectionTest(unittest.TestCase):
+    def test_rejects_an_unauthorized_adb_target(self):
+        with patch(
+            "scripts.youtube_playlist_e2e.subprocess.run",
+            return_value=CompletedProcess(
+                ["adb", "connect"], 0, "connected\n", ""
+            ),
+        ), patch(
+            "scripts.youtube_playlist_e2e.run_adb",
+            return_value="unauthorized",
+        ):
+            with self.assertRaisesRegex(E2EDeviceError, "not authorized"):
+                connect_device("192.168.50.132:5555")
+
+
+class E2ERunTest(unittest.TestCase):
+    def test_builds_cast_sequence_for_each_playlist_item(self):
+        config = E2EConfig(
+            serial="192.168.50.132:5555",
+            host="192.168.50.132",
+            playlist_url="https://youtube.invalid/playlist",
+            item_count=2,
+            repo_root=Path("."),
+        )
+        items = [
+            PlaylistItem(1, "First", "https://media.invalid/1.mp4", "video/mp4"),
+            PlaylistItem(2, "Second", "https://media.invalid/2.mp4", "video/mp4"),
+        ]
+        client = Mock()
+        client.launch.return_value = "transport-0"
+
+        with patch(
+            "scripts.youtube_playlist_e2e.run_adb"
+        ) as adb, patch(
+            "scripts.youtube_playlist_e2e.connect_device"
+        ) as connect_device, patch(
+            "scripts.youtube_playlist_e2e.resolve_playlist",
+            return_value=items,
+        ), patch(
+            "scripts.youtube_playlist_e2e.CastV2Client.connect",
+            return_value=client,
+        ), patch(
+            "scripts.youtube_playlist_e2e.collect_device_logs",
+            return_value="D/CastProtocol: Media: LOAD\n",
+        ):
+            run_e2e(config)
+
+        self.assertEqual(client.load_and_wait.call_count, 2)
+        client.load_and_wait.assert_has_calls(
+            [
+                call("https://media.invalid/1.mp4", "video/mp4"),
+                call("https://media.invalid/2.mp4", "video/mp4"),
+            ]
+        )
+        connect_device.assert_called_once_with(config.serial)
+        client.verify_device_auth.assert_called_once_with()
+        client.launch.assert_called_once_with("94D6EAF4")
+        self.assertIn(
+            call(
+                "192.168.50.132:5555",
+                "shell",
+                "am",
+                "force-stop",
+                "cz.blackhex.castreceiver",
+            ),
+            adb.mock_calls,
+        )
+
+
+class CliEntryPointTest(unittest.TestCase):
+    def test_direct_script_entry_point_exposes_help(self):
+        repo_root = Path(__file__).resolve().parents[1]
+
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "scripts" / "youtube_playlist_e2e.py"),
+                "--help",
+            ],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("--env-file", completed.stdout)
