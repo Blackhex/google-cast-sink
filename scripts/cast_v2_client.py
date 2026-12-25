@@ -32,11 +32,22 @@ class CastProtocolError(ValueError):
     pass
 
 
-def recv_exact(sock, length: int) -> bytes:
+def recv_exact(
+    sock,
+    length: int,
+    deadline: float | None = None,
+) -> bytes:
     chunks = []
     remaining = length
     while remaining:
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise socket.timeout("Cast frame deadline exceeded")
+            sock.settimeout(timeout)
         chunk = sock.recv(remaining)
+        if deadline is not None and time.monotonic() > deadline:
+            raise socket.timeout("Cast frame deadline exceeded")
         if not chunk:
             raise CastProtocolError("Cast socket closed during a frame")
         chunks.append(chunk)
@@ -196,12 +207,33 @@ def decode_cast_frame(body: bytes) -> CastFrame:
 
 
 def verify_device_auth_message(payload: bytes, peer_cert_der: bytes) -> None:
+    def required_length_field(
+        fields: dict[int, list[tuple[int, object]]],
+        field_number: int,
+        name: str,
+    ) -> bytes:
+        values = fields.get(field_number, [])
+        if not values:
+            raise CastProtocolError(f"{name} is missing")
+        wire_type, value = values[0]
+        if wire_type != 2 or not isinstance(value, bytes):
+            raise CastProtocolError(f"{name} must be length-delimited")
+        return value
+
     outer = decode_length_fields(payload)
-    if 2 not in outer:
-        raise CastProtocolError("device-auth response is missing")
-    response = decode_length_fields(bytes(outer[2][0][1]))
-    signature = bytes(response[1][0][1])
-    response_cert_der = bytes(response[2][0][1])
+    response = decode_length_fields(
+        required_length_field(outer, 2, "device-auth response")
+    )
+    signature = required_length_field(
+        response,
+        1,
+        "device-auth signature",
+    )
+    response_cert_der = required_length_field(
+        response,
+        2,
+        "device-auth certificate",
+    )
     if response_cert_der != peer_cert_der:
         raise CastProtocolError("device-auth certificate differs from TLS cert")
     certificate = x509.load_der_x509_certificate(response_cert_der)
@@ -229,6 +261,7 @@ def verify_playback_advances(
         raise AssertionError("media never entered PLAYING")
     if not any(
         status.player_state == "PLAYING"
+        and status.media_session_id == playing.media_session_id
         and status.current_time >= playing.current_time + 1.0
         for status in matching
         if status is not playing
@@ -253,11 +286,16 @@ class CastV2Client:
     def _send(self, frame: CastFrame) -> None:
         self._socket.sendall(encode_cast_frame(frame))
 
-    def _receive_frame(self) -> CastFrame:
-        length = struct.unpack(">I", recv_exact(self._socket, 4))[0]
+    def _receive_frame(self, deadline: float | None = None) -> CastFrame:
+        length = struct.unpack(
+            ">I",
+            recv_exact(self._socket, 4, deadline),
+        )[0]
         if length <= 0 or length > 1_048_576:
             raise CastProtocolError(f"invalid Cast frame length {length}")
-        return decode_cast_frame(recv_exact(self._socket, length))
+        return decode_cast_frame(
+            recv_exact(self._socket, length, deadline)
+        )
 
     def _send_json(self, destination: str, namespace: str, payload: dict) -> None:
         self._send(
@@ -277,9 +315,8 @@ class CastV2Client:
     ) -> dict:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            self._socket.settimeout(max(0.1, deadline - time.monotonic()))
             try:
-                frame = self._receive_frame()
+                frame = self._receive_frame(deadline)
             except socket.timeout:
                 continue
             if frame.namespace != namespace or frame.payload_text is None:
@@ -325,7 +362,10 @@ class CastV2Client:
         )
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            frame = self._receive_frame()
+            try:
+                frame = self._receive_frame(deadline)
+            except socket.timeout:
+                continue
             if (
                 frame.namespace
                 == "urn:x-cast:com.google.cast.tp.deviceauth"
@@ -350,11 +390,15 @@ class CastV2Client:
             "urn:x-cast:com.google.cast.receiver",
             {"type": "GET_STATUS", "requestId": status_request_id},
         )
-        self._wait_json(
+        status = self._wait_json(
             "urn:x-cast:com.google.cast.receiver",
             status_request_id,
             5.0,
         )
+        if status.get("type") != "RECEIVER_STATUS":
+            raise CastProtocolError(
+                "GET_STATUS did not return RECEIVER_STATUS"
+            )
 
         launch_request_id = self._next_request_id()
         self._send_json(
@@ -371,6 +415,10 @@ class CastV2Client:
             launch_request_id,
             5.0,
         )
+        if launch.get("type") != "RECEIVER_STATUS":
+            raise CastProtocolError(
+                "LAUNCH did not return RECEIVER_STATUS"
+            )
         applications = launch.get("status", {}).get("applications", [])
         application = next(
             (
@@ -384,7 +432,12 @@ class CastV2Client:
             raise CastProtocolError(
                 f"LAUNCH did not report application {app_id}"
             )
-        self._transport_id = str(application["transportId"])
+        transport_id = application.get("transportId")
+        if not isinstance(transport_id, str) or not transport_id:
+            raise CastProtocolError(
+                f"LAUNCH did not report transportId for {app_id}"
+            )
+        self._transport_id = transport_id
         self._send_json(
             self._transport_id,
             "urn:x-cast:com.google.cast.tp.connection",

@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import json
+import socket
 import struct
 import unittest
+from unittest.mock import patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -10,6 +13,7 @@ from cryptography.x509.oid import NameOID
 from scripts.cast_v2_client import (
     CastFrame,
     CastProtocolError,
+    CastV2Client,
     MediaStatus,
     decode_cast_frame,
     encode_cast_frame,
@@ -18,6 +22,75 @@ from scripts.cast_v2_client import (
     verify_device_auth_message,
     verify_playback_advances,
 )
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class _ScriptedSocket:
+    def __init__(
+        self,
+        incoming: bytes,
+        *,
+        clock: _FakeClock | None = None,
+        chunk_delay: float = 0.0,
+        max_chunk: int | None = None,
+    ):
+        self._incoming = incoming
+        self._offset = 0
+        self._clock = clock
+        self._chunk_delay = chunk_delay
+        self._max_chunk = max_chunk
+        self.timeout = None
+        self.sent = []
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def recv(self, length):
+        if self._offset == len(self._incoming):
+            return b""
+        if self._clock is not None:
+            if self.timeout is not None and self._chunk_delay > self.timeout:
+                self._clock.advance(self.timeout)
+                raise socket.timeout()
+            self._clock.advance(self._chunk_delay)
+        if self._max_chunk is not None:
+            length = min(length, self._max_chunk)
+        end = min(self._offset + length, len(self._incoming))
+        chunk = self._incoming[self._offset:end]
+        self._offset = end
+        return chunk
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def close(self):
+        pass
+
+
+def _wire_frame(*, payload_text=None, payload_binary=None):
+    return encode_cast_frame(
+        CastFrame(
+            source_id="receiver-0",
+            destination_id="sender-e2e",
+            namespace=(
+                "urn:x-cast:com.google.cast.receiver"
+                if payload_text is not None
+                else "urn:x-cast:com.google.cast.tp.deviceauth"
+            ),
+            payload_text=payload_text,
+            payload_binary=payload_binary,
+        )
+    )
 
 
 class CastFrameTest(unittest.TestCase):
@@ -155,6 +228,109 @@ class CastFrameTest(unittest.TestCase):
 
 
 class PlaybackAssertionsTest(unittest.TestCase):
+    def test_partial_frames_cannot_extend_wait_deadlines(self):
+        scenarios = (
+            (
+                "json",
+                _wire_frame(
+                    payload_text=json.dumps(
+                        {"type": "RECEIVER_STATUS", "requestId": 1}
+                    )
+                ),
+                1.0,
+            ),
+            (
+                "device-auth",
+                _wire_frame(payload_binary=b"x" * 100),
+                10.0,
+            ),
+        )
+
+        for operation, incoming, timeout in scenarios:
+            with self.subTest(operation=operation):
+                clock = _FakeClock()
+                sock = _ScriptedSocket(
+                    incoming,
+                    clock=clock,
+                    chunk_delay=0.2,
+                    max_chunk=1,
+                )
+                client = CastV2Client(sock, b"")
+                with patch(
+                    "scripts.cast_v2_client.time.monotonic",
+                    side_effect=clock.monotonic,
+                ):
+                    with self.assertRaises(TimeoutError):
+                        if operation == "json":
+                            client._wait_json(
+                                "urn:x-cast:com.google.cast.receiver",
+                                1,
+                                timeout,
+                            )
+                        else:
+                            client.verify_device_auth()
+                self.assertLessEqual(clock.now, timeout)
+
+    def test_launch_requires_receiver_status_and_transport_id(self):
+        app_id = "94D6EAF4"
+        valid_initial = {
+            "type": "RECEIVER_STATUS",
+            "requestId": 1,
+            "status": {"applications": []},
+        }
+        valid_application = {
+            "appId": app_id,
+            "transportId": "transport-1",
+        }
+        valid_launch = {
+            "type": "RECEIVER_STATUS",
+            "requestId": 2,
+            "status": {"applications": [valid_application]},
+        }
+        cases = (
+            (
+                "initial response type",
+                {**valid_initial, "type": "LAUNCH_ERROR"},
+                valid_launch,
+            ),
+            (
+                "launch response type",
+                valid_initial,
+                {**valid_launch, "type": "LAUNCH_ERROR"},
+            ),
+            (
+                "missing transportId",
+                valid_initial,
+                {
+                    **valid_launch,
+                    "status": {"applications": [{"appId": app_id}]},
+                },
+            ),
+            (
+                "null transportId",
+                valid_initial,
+                {
+                    **valid_launch,
+                    "status": {
+                        "applications": [
+                            {"appId": app_id, "transportId": None}
+                        ]
+                    },
+                },
+            ),
+        )
+
+        for case, initial, launch in cases:
+            with self.subTest(case=case):
+                incoming = b"".join(
+                    _wire_frame(payload_text=json.dumps(payload))
+                    for payload in (initial, launch)
+                )
+                client = CastV2Client(_ScriptedSocket(incoming), b"")
+
+                with self.assertRaises(CastProtocolError):
+                    client.launch(app_id)
+
     def test_device_auth_signature_matches_tls_certificate(self):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         now = datetime.now(timezone.utc)
@@ -182,6 +358,52 @@ class PlaybackAssertionsTest(unittest.TestCase):
 
         verify_device_auth_message(auth_response, cert_der)
 
+    def test_device_auth_rejects_missing_or_wrong_wire_type_fields(self):
+        huge_varint = encode_varint(2**64 - 1)
+        signature_as_varint = encode_varint((1 << 3) | 0) + huge_varint
+        certificate_as_varint = encode_varint((2 << 3) | 0) + huge_varint
+        cases = (
+            (
+                "response wrong wire type",
+                encode_varint((2 << 3) | 0) + huge_varint,
+            ),
+            (
+                "missing signature",
+                encode_length_field(
+                    2,
+                    encode_length_field(2, b"peer"),
+                ),
+            ),
+            (
+                "missing certificate",
+                encode_length_field(
+                    2,
+                    encode_length_field(1, b"signature"),
+                ),
+            ),
+            (
+                "signature wrong wire type",
+                encode_length_field(
+                    2,
+                    signature_as_varint
+                    + encode_length_field(2, b"peer"),
+                ),
+            ),
+            (
+                "certificate wrong wire type",
+                encode_length_field(
+                    2,
+                    encode_length_field(1, b"signature")
+                    + certificate_as_varint,
+                ),
+            ),
+        )
+
+        for case, payload in cases:
+            with self.subTest(case=case):
+                with self.assertRaises(CastProtocolError):
+                    verify_device_auth_message(payload, b"peer")
+
     def test_playback_must_enter_playing_and_advance(self):
         statuses = [
             MediaStatus("BUFFERING", 0.0, "stream", 1),
@@ -195,6 +417,15 @@ class PlaybackAssertionsTest(unittest.TestCase):
         statuses = [
             MediaStatus("PLAYING", 4.0, "stream", 1),
             MediaStatus("PLAYING", 4.0, "stream", 1),
+        ]
+
+        with self.assertRaises(AssertionError):
+            verify_playback_advances(statuses, "stream")
+
+    def test_playback_rejects_advancement_from_a_different_session(self):
+        statuses = [
+            MediaStatus("PLAYING", 0.0, "stream", 1),
+            MediaStatus("PLAYING", 1.5, "stream", 2),
         ]
 
         with self.assertRaises(AssertionError):
