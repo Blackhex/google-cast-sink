@@ -28,6 +28,7 @@ The custom speed namespace is
 ### Requirements
 
 - JDK 17 or 21 (the current Android Gradle Plugin lint tooling fails on JDK 25)
+- Gradle wrapper 8.9 (included; use `gradlew.bat` rather than a system Gradle)
 - Android SDK (compile SDK 35)
 - A connected Android device for installation; ADB must be configured
 
@@ -83,7 +84,9 @@ pwsh -NoProfile -File .\scripts\run-device-task.ps1 -Operation Install -Variant 
 ```
 
 The same operations are available from the VS Code Command Palette with
-`Group/Task/Variant` task labels:
+`Group/Task/Variant` task labels. Gradle-backed tasks set `JAVA_HOME` to
+`${env:ProgramFiles}\Java\jdk-21`, so they do not depend on the Java version
+used to launch VS Code:
 
 | Task | Purpose |
 | --- | --- |

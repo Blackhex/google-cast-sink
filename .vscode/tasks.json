@@ -10,7 +10,10 @@
         "--console=plain"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": {
@@ -27,7 +30,10 @@
         "--console=plain"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": {
@@ -43,7 +49,10 @@
         "--console=plain"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": {
@@ -59,7 +68,10 @@
         "--console=plain"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": {
@@ -75,7 +87,10 @@
         "--console=plain"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": {
@@ -91,7 +106,10 @@
         "--console=plain"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": {
@@ -113,7 +131,10 @@
         "Debug"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": "none"
@@ -133,7 +154,10 @@
         "Release"
       ],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "JAVA_HOME": "${env:ProgramFiles}\\Java\\jdk-21"
+        }
       },
       "problemMatcher": "$gradle",
       "group": "none"
