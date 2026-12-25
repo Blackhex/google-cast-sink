@@ -120,6 +120,10 @@ def decode_cast_frame(body: bytes) -> CastFrame:
             )
         return value
 
+    if len(fields.get(1, [])) != 1:
+        raise CastProtocolError(
+            "protocol version field must appear exactly once"
+        )
     protocol_version = required_field(1, 0)
     if protocol_version != 0:
         raise CastProtocolError(

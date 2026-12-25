@@ -92,6 +92,18 @@ class CastFrameTest(unittest.TestCase):
                 with self.assertRaises(CastProtocolError):
                     decode_cast_frame(malformed_body)
 
+    def test_decode_rejects_duplicate_protocol_version(self):
+        frame = CastFrame(
+            source_id="sender-e2e",
+            destination_id="receiver-0",
+            namespace="urn:x-cast:com.google.cast.receiver",
+            payload_text="{}",
+        )
+        body = encode_cast_frame(frame)[4:]
+
+        with self.assertRaisesRegex(CastProtocolError, "protocol version"):
+            decode_cast_frame(body + b"\x08\x01")
+
     def test_decode_rejects_field_zero(self):
         frame = CastFrame(
             source_id="sender-e2e",
