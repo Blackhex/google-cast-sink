@@ -9,6 +9,9 @@ from subprocess import CompletedProcess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
+from urllib.parse import urlunsplit
+
+from yt_dlp import YoutubeDL
 
 from scripts.cast_v2_client import CastProtocolError
 from scripts.youtube_playlist_e2e import (
@@ -96,6 +99,114 @@ class DotenvTest(unittest.TestCase):
 
 
 class PlaylistResolverTest(unittest.TestCase):
+    def test_prefers_http_progressive_media_over_higher_quality_hls(self):
+        cases = (
+            ("http", "mp4", "video/mp4"),
+            ("https", "mp4", "video/mp4"),
+            ("http", "webm", "video/webm"),
+            ("https", "webm", "video/webm"),
+        )
+        for protocol, extension, content_type in cases:
+            with self.subTest(protocol=protocol, extension=extension):
+                progressive_url = urlunsplit(
+                    (protocol, "media.invalid", f"/progressive.{extension}", "", "")
+                )
+                metadata = {
+                    "id": "progressive-preference",
+                    "title": "Progressive preferred",
+                    "formats": [
+                        {
+                            "format_id": "progressive",
+                            "url": progressive_url,
+                            "ext": extension,
+                            "protocol": protocol,
+                            "vcodec": "h264" if extension == "mp4" else "vp9",
+                            "acodec": "aac" if extension == "mp4" else "opus",
+                            "height": 480,
+                            "tbr": 1000,
+                        },
+                        {
+                            "format_id": "hls",
+                            "url": urlunsplit(
+                                ("https", "media.invalid", "/variant.m3u8", "", "")
+                            ),
+                            "manifest_url": urlunsplit(
+                                ("https", "media.invalid", "/master.m3u8", "", "")
+                            ),
+                            "ext": "mp4",
+                            "protocol": "m3u8_native",
+                            "vcodec": "h264",
+                            "acodec": "aac",
+                            "height": 2160,
+                            "tbr": 8000,
+                        },
+                    ],
+                }
+                with patch.object(
+                    YoutubeDL,
+                    "extract_info",
+                    autospec=True,
+                    side_effect=lambda downloader, _url, download: (
+                        downloader.process_ie_result(metadata, download=download)
+                    ),
+                ):
+                    items = resolve_playlist("playlist", 1)
+
+                self.assertTrue(
+                    items[0].stream_url == progressive_url,
+                    "HTTP/HTTPS progressive media must be preferred over HLS",
+                )
+                self.assertEqual(items[0].content_type, content_type)
+
+    def test_classifies_muxed_native_hls_mp4_as_hls_master(self):
+        manifest_url = urlunsplit(
+            ("https", "media.invalid", "/master.m3u8", "", "")
+        )
+        entry = {
+            "title": "Muxed HLS",
+            "url": urlunsplit(
+                ("https", "media.invalid", "/variant.m3u8", "", "")
+            ),
+            "manifest_url": manifest_url,
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "vcodec": "h264",
+            "acodec": "aac",
+        }
+        with patch(
+            "scripts.youtube_playlist_e2e.YoutubeDL"
+        ) as downloader_type:
+            downloader_type.return_value.__enter__.return_value.extract_info.return_value = (
+                entry
+            )
+            items = resolve_playlist("playlist", 1)
+
+        self.assertEqual(items[0].content_type, "application/x-mpegURL")
+        self.assertTrue(
+            items[0].stream_url == manifest_url,
+            "HLS must use the master manifest rather than the selected variant",
+        )
+
+    def test_rejects_muxed_native_hls_without_a_master_manifest(self):
+        entry = {
+            "title": "HLS without a master",
+            "url": urlunsplit(
+                ("https", "media.invalid", "/variant.m3u8", "", "")
+            ),
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "vcodec": "h264",
+            "acodec": "aac",
+        }
+        with patch(
+            "scripts.youtube_playlist_e2e.YoutubeDL"
+        ) as downloader_type:
+            downloader_type.return_value.__enter__.return_value.extract_info.return_value = (
+                entry
+            )
+            with self.assertRaises(PlaylistResolutionError):
+                resolve_playlist("playlist", 1)
+
     def test_resolves_requested_number_of_progressive_entries(self):
         fake_result = {
             "entries": [

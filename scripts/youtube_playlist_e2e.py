@@ -227,8 +227,8 @@ def load_e2e_config(args: argparse.Namespace) -> E2EConfig:
 
 
 FORMAT = (
-    "best[ext=mp4][vcodec!=none][acodec!=none]/"
-    "best[ext=webm][vcodec!=none][acodec!=none]/"
+    "best[ext=mp4][protocol~='^https?$'][vcodec!=none][acodec!=none]/"
+    "best[ext=webm][protocol~='^https?$'][vcodec!=none][acodec!=none]/"
     "bestvideo[protocol=m3u8_native]"
 )
 
@@ -266,7 +266,14 @@ def resolve_playlist(url: str, item_count: int) -> list[PlaylistItem]:
             raise PlaylistResolutionError(
                 f"playlist entry {index} has no supported A/V stream"
             )
-        if entry.get("acodec") not in (None, "none") and entry.get("url"):
+        if str(entry.get("protocol", "")).startswith("m3u8"):
+            if not entry.get("manifest_url"):
+                raise PlaylistResolutionError(
+                    f"playlist entry {index} has no supported A/V stream"
+                )
+            stream_url = str(entry["manifest_url"])
+            content_type = "application/x-mpegURL"
+        elif entry.get("acodec") not in (None, "none") and entry.get("url"):
             extension = str(entry.get("ext", "")).lower()
             content_types = {
                 "mp4": "video/mp4",
@@ -279,12 +286,6 @@ def resolve_playlist(url: str, item_count: int) -> list[PlaylistItem]:
                 )
             stream_url = str(entry["url"])
             content_type = content_types[extension]
-        elif (
-            entry.get("manifest_url")
-            and str(entry.get("protocol", "")).startswith("m3u8")
-        ):
-            stream_url = str(entry["manifest_url"])
-            content_type = "application/x-mpegURL"
         else:
             raise PlaylistResolutionError(
                 f"playlist entry {index} has no supported A/V stream"
