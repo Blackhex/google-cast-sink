@@ -130,6 +130,56 @@ class PlaylistResolverTest(unittest.TestCase):
             "video/mp4",
         ])
 
+    def test_resolves_hls_master_when_progressive_stream_is_unavailable(self):
+        manifest_url = "https://media.invalid/master/index.m3u8?sig=secret"
+        fake_result = {
+            "entries": [
+                {
+                    "title": "Overgrown",
+                    "url": "https://media.invalid/video/index.m3u8",
+                    "manifest_url": manifest_url,
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "h264",
+                    "acodec": "none",
+                }
+            ]
+        }
+
+        class HlsOnlyDownloader:
+            def __init__(self, options):
+                if (
+                    "bestvideo[protocol=m3u8_native]"
+                    not in options["format"]
+                ):
+                    raise RuntimeError("requested format is unavailable")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def extract_info(self, _url, download):
+                if download is not False:
+                    raise AssertionError("resolver must not download media")
+                return fake_result
+
+        with patch(
+            "scripts.youtube_playlist_e2e.YoutubeDL",
+            HlsOnlyDownloader,
+        ):
+            try:
+                items = resolve_playlist(
+                    "https://youtube.invalid/playlist",
+                    1,
+                )
+            except PlaylistResolutionError as error:
+                self.fail(f"HLS master should be playable: {error}")
+
+        self.assertEqual(items[0].stream_url, manifest_url)
+        self.assertEqual(items[0].content_type, "application/x-mpegURL")
+
     def test_rejects_too_few_playable_entries(self):
         with patch(
             "scripts.youtube_playlist_e2e.YoutubeDL"

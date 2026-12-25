@@ -228,7 +228,8 @@ def load_e2e_config(args: argparse.Namespace) -> E2EConfig:
 
 FORMAT = (
     "best[ext=mp4][vcodec!=none][acodec!=none]/"
-    "best[ext=webm][vcodec!=none][acodec!=none]"
+    "best[ext=webm][vcodec!=none][acodec!=none]/"
+    "bestvideo[protocol=m3u8_native]"
 )
 
 
@@ -261,30 +262,39 @@ def resolve_playlist(url: str, item_count: int) -> list[PlaylistItem]:
             raise PlaylistResolutionError(
                 f"playlist entry {index} is unavailable"
             )
-        if (
-            not entry.get("url")
-            or not entry.get("title")
-            or entry.get("vcodec") in (None, "none")
-            or entry.get("acodec") in (None, "none")
-        ):
+        if not entry.get("title") or entry.get("vcodec") in (None, "none"):
             raise PlaylistResolutionError(
-                f"playlist entry {index} has no progressive A/V stream"
+                f"playlist entry {index} has no supported A/V stream"
             )
-        extension = str(entry.get("ext", "")).lower()
-        content_types = {
-            "mp4": "video/mp4",
-            "webm": "video/webm",
-        }
-        if extension not in content_types:
+        if entry.get("acodec") not in (None, "none") and entry.get("url"):
+            extension = str(entry.get("ext", "")).lower()
+            content_types = {
+                "mp4": "video/mp4",
+                "webm": "video/webm",
+            }
+            if extension not in content_types:
+                raise PlaylistResolutionError(
+                    f"playlist entry {index} uses unsupported format "
+                    f"{extension}"
+                )
+            stream_url = str(entry["url"])
+            content_type = content_types[extension]
+        elif (
+            entry.get("manifest_url")
+            and str(entry.get("protocol", "")).startswith("m3u8")
+        ):
+            stream_url = str(entry["manifest_url"])
+            content_type = "application/x-mpegURL"
+        else:
             raise PlaylistResolutionError(
-                f"playlist entry {index} uses unsupported format {extension}"
+                f"playlist entry {index} has no supported A/V stream"
             )
         items.append(
             PlaylistItem(
                 index=index,
                 title=str(entry["title"]),
-                stream_url=str(entry["url"]),
-                content_type=content_types[extension],
+                stream_url=stream_url,
+                content_type=content_type,
             )
         )
         if len(items) == item_count:

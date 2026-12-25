@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -28,6 +30,13 @@ class CastActivity : AppCompatActivity() {
     private lateinit var playerView: PlayerView
     private lateinit var speedOverlay: TextView
     private lateinit var speedManager: PlaybackSpeedManager
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mediaStatusUpdater = MediaStatusUpdater(
+        schedule = { task, delay -> mainHandler.postDelayed(task, delay) },
+        cancel = { task -> mainHandler.removeCallbacks(task) },
+        updateStatus = ::updateCachedMediaStatus
+    )
 
     private var currentContentId: String = ""
     private var currentContentType: String = "video/mp4"
@@ -257,9 +266,11 @@ class CastActivity : AppCompatActivity() {
             addAction(CastService.ACTION_SPEED_MESSAGE)
         }
         registerReceiver(mediaReceiver, filter, RECEIVER_NOT_EXPORTED)
+        mediaStatusUpdater.start()
     }
 
     override fun onStop() {
+        mediaStatusUpdater.stop()
         super.onStop()
 
         Log.d(TAG, "onStop")
